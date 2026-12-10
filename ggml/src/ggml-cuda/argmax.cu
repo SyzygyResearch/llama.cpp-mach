@@ -119,8 +119,8 @@ static __global__ void argmax_masked_f32(
 
 #pragma unroll
     for (int offset = WARP_SIZE/2; offset > 0; offset >>= 1) {
-        const float val = __shfl_xor_sync(0xFFFFFFFF, maxval, offset, WARP_SIZE);
-        const int col = __shfl_xor_sync(0xFFFFFFFF, argmax, offset, WARP_SIZE);
+        const float val = ggml_cuda_shfl_xor(maxval, offset, WARP_SIZE);
+        const int   col = ggml_cuda_shfl_xor(argmax, offset, WARP_SIZE);
         if (argmax_masked_better(val, col, maxval, argmax)) {
             maxval = val;
             argmax = col;
@@ -146,8 +146,8 @@ static __global__ void argmax_masked_f32(
             argmax = lane_id < n_warps ? shared_argmax[lane_id] : -1;
 #pragma unroll
             for (int offset = WARP_SIZE/2; offset > 0; offset >>= 1) {
-                const float val = __shfl_xor_sync(0xFFFFFFFF, maxval, offset, WARP_SIZE);
-                const int col = __shfl_xor_sync(0xFFFFFFFF, argmax, offset, WARP_SIZE);
+                const float val = ggml_cuda_shfl_xor(maxval, offset, WARP_SIZE);
+                const int   col = ggml_cuda_shfl_xor(argmax, offset, WARP_SIZE);
                 if (argmax_masked_better(val, col, maxval, argmax)) {
                     maxval = val;
                     argmax = col;

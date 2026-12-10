@@ -3,6 +3,8 @@
 #include "cp-async.cuh"
 #include "inkling2.cuh"
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+
 #include <mma.h>
 
 #define TRELLIS_ROT_THREADS 256
@@ -91,13 +93,9 @@ static __device__ __forceinline__ int trellis_expert(const int32_t * ids, int sl
 // L1 prefetch of line t of the 128-byte lines that [p, p + nbytes) touches; returns 0 from an asm without side effects, for a load to depend on
 static __device__ __forceinline__ int trellis_prefetch_l1(const void * p, const int nbytes, const int t) {
     int z = 0;
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     asm("{\n\t.reg .pred q;\n\t.reg .b64 a, e;\n\tand.b64 a, %1, -128;\n\tadd.s64 a, a, %3;\n\tadd.s64 e, %1, %2;\n\t"
         "setp.lt.u64 q, a, e;\n\t@q prefetch.global.L1 [a];\n\tmov.u32 %0, 0;\n\t}"
         : "=r"(z) : "l"(p), "l"((int64_t) nbytes), "l"((int64_t) t*128));
-#else
-    GGML_UNUSED_VARS(p, nbytes, t);
-#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     return z;
 }
 
@@ -967,12 +965,10 @@ static void trellis_rot_launch(cudaStream_t stream, const int rot, const int len
     const size_t smpbo = ggml_cuda_info().devices[ggml_cuda_get_device()].smpbo;
     auto set_shm = [&](auto kernel, const size_t nbytes) {
         GGML_ASSERT(nbytes <= smpbo);
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
         // every instantiation has the same function type, so no static "done" flag per kernel here
         if (nbytes > 48*1024) {
             CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) nbytes));
         }
-#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     };
     if constexpr (OUT) {
         if (epi && epi->group) {
@@ -1673,12 +1669,7 @@ static __device__ __forceinline__ void trellis_lean_strips(
                     const uint32_t st  = trellis_lean_state<false>(u, j*BITS);
                     const uint32_t idx = ((st*A0) >> 26) + ((st*A1) >> 26);
                     float w;
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
                     asm volatile("ld.shared.f32 %0, [%1];" : "=f"(w) : "r"(idx*(BOTH ? 256 : 128) + lsh));
-#else
-                    w = *(const float *) (tsm + idx*(BOTH ? 256 : 128) + lane4);
-                    GGML_UNUSED(lsh);
-#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
                     const float4 & xv  = xq[j/4];
                     dot = fmaf(w, j % 4 == 0 ? xv.x : j % 4 == 1 ? xv.y : j % 4 == 2 ? xv.z : xv.w, dot);
                 }
@@ -1915,11 +1906,7 @@ static __global__ void __launch_bounds__(NT, 3*TRELLIS_LEAN_THREADS/NT) trellis_
 #pragma unroll
                 for (int r = 0; r < R; ++r) {
                     const uint32_t * w = (const uint32_t *) M.codes + (uint32_t) (min(g*R + r, Mb - 1)*Nb + b0)*tw32 + (i ? tw32 - 1 : 0);
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
                     asm volatile("prefetch.global.L1 [%0];" : : "l"(w));
-#else
-                    GGML_UNUSED(w);
-#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
                 }
             }
         }
@@ -2629,9 +2616,7 @@ static int trellis_lean_occ(K kernel, const int ik, const int device, const size
     static int lean_occ[TRELLIS_LEAN_N_INST][GGML_CUDA_MAX_DEVICES] = {};
     int & occ = lean_occ[ik][device];
     if (occ == 0) {
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
         CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smax));
-#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
         int q = 0;
         CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&q, kernel, threads, smax));
         occ = std::max(q, 1);
@@ -2687,9 +2672,7 @@ static int trellis_leanmc_occ(K kernel, const int ik, const int device, const si
     static int leanmc_occ[TRELLIS_LEANMC_N_INST][GGML_CUDA_MAX_DEVICES] = {};
     int & occ = leanmc_occ[ik][device];
     if (occ == 0) {
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
         CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smax));
-#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
         int q = 0;
         CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&q, kernel, TRELLIS_LEAN_THREADS, smax));
         occ = std::max(q, 1);
@@ -3487,11 +3470,9 @@ bool ggml_cuda_op_trellis_mm_group(ggml_backend_cuda_context & ctx, ggml_tensor 
         if (go.n_ops > 0) {
             GGML_ASSERT(shm <= ggml_cuda_info().devices[ctx.device].smpbo);
             auto kernel = trellis_rot_out_slot_group_kernel;
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
             if (shm > 48*1024) {
                 CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) shm));
             }
-#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
             ggml_cuda_kernel_launch(kernel, {dim3(blocks), dim3((unsigned) threads), shm, stream}, go);
             CUDA_CHECK(cudaGetLastError());
         }
@@ -3678,3 +3659,57 @@ bool ggml_cuda_trellis_supported(const ggml_tensor * op) {
     }
     return false;
 }
+
+#else
+
+void ggml_cuda_op_trellis_mm(ggml_backend_cuda_context &, ggml_tensor * dst) {
+    GGML_LOG_ERROR("%s: trellis ops need CUDA\n", ggml_op_desc(dst));
+}
+
+bool ggml_cuda_trellis_epi_supported(const ggml_tensor *, int) {
+    return false;
+}
+
+bool ggml_cuda_trellis_epi_tok_supported(const ggml_tensor *, int) {
+    return false;
+}
+
+bool ggml_cuda_trellis_epi_grouped_supported(const ggml_tensor *, int) {
+    return false;
+}
+
+void ggml_cuda_op_trellis_mm_epi(ggml_backend_cuda_context &, ggml_tensor * dst, const ggml_cuda_trellis_epi &) {
+    GGML_LOG_ERROR("%s: trellis ops need CUDA\n", ggml_op_desc(dst));
+}
+
+bool ggml_cuda_trellis_group_supported(const ggml_tensor *) {
+    return false;
+}
+
+bool ggml_cuda_trellis_pending_done(const ggml_backend_cuda_context &, const ggml_tensor *) {
+    return false;
+}
+
+bool ggml_cuda_op_trellis_mm_group(ggml_backend_cuda_context &, ggml_tensor * const *, int, const ggml_cuda_trellis_group_out *) {
+    return false;
+}
+
+void ggml_cuda_trellis_pending_release(ggml_backend_cuda_context &) {
+}
+
+bool ggml_cuda_trellis_situ_next(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, ggml_cuda_trellis_epi &) {
+    return false;
+}
+
+void ggml_cuda_trellis_situ_next_release(ggml_backend_cuda_context &) {
+}
+
+void ggml_cuda_op_trellis_get_rows(ggml_backend_cuda_context &, ggml_tensor * dst) {
+    GGML_LOG_ERROR("%s: trellis ops need CUDA\n", ggml_op_desc(dst));
+}
+
+bool ggml_cuda_trellis_supported(const ggml_tensor *) {
+    return false;
+}
+
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
