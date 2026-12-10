@@ -1,8 +1,7 @@
 #version 450
 
-// Mach-1 int5-g64 lm_head matmul (payload v3): W[r,j] = q * f32(gscale[r][j/64])
-// with q int5 in [-16,15], 8 codes per 5 little-endian bytes. One thread per
-// output row x token-tile, accumulating dots on the fly.
+// int5 output head: W[r,j] = q * gscale[r][j/64], q in [-16,15], 8 codes per 5 little-endian bytes.
+// One thread per (output row, tile of tokens).
 
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_control_flow_attributes : require

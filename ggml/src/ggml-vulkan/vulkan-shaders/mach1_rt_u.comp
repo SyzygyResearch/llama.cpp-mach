@@ -1,8 +1,7 @@
 #version 450
 
-// Mach-1 rotated NE spine (payload v3), phase 1: u = H_n(su ⊙ x) per token.
-// One workgroup per token; FWHT in shared memory. su is F32 (int8 signs).
-// Scratch half layout: u [T, n] then v [T, m].
+// Rotated matmul step 1: u = H_n(su * x) per token, su holds signs. Scratch layout: u [T, n] then v [T, m].
+// One workgroup per token, FWHT in shared memory.
 
 #extension GL_EXT_control_flow_attributes : require
 

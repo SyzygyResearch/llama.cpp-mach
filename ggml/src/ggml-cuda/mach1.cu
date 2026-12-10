@@ -1,6 +1,8 @@
 #include "common.cuh"
 #include "cp-async.cuh"
 #include "mach1.cuh"
+#include "mach1-d4.cuh"
+#include "graph.cuh"
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
@@ -5264,106 +5266,6 @@ static __global__ void mach1_rt_u16_kernel(
     }
 }
 
-// Skinny stock-op GEMM lane (GGML_MACH1_SKINNY_MM=1). The mach1 checkpoint
-// keeps the GDN beta/alpha projections and the router gate as raw F32
-// tensors, and at prefill their mul_mats fall through to the sgemm fallback:
-// the prefill2k census reads 673 us/call for s0=2048x32 d=32x2048 against
-// q4_K's 128 for the same shape (~40 ms per 2048-token ubatch over 60
-// calls, plus the 256-row router at 327 us x40). Route them through the
-// same per-shape-handle GemmEx path as the rt TC apply: mirror the weight
-// to f16 once per process, convert the activations per call, 32F
-// accumulate. The nt >= mach1_pp_min() floor (256; 128 under PPLOW, never
-// below 64) keeps decode bitwise-untouched; quality rides the
-// prefill-shaped KLD gate like the rest of the PP stack.
-
-bool ggml_cuda_mach1_skinny_mm(ggml_backend_cuda_context & ctx,
-                               const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
-    static const bool on = mach1_env_int("GGML_MACH1_SKINNY_MM", 0) != 0;
-    if (!on) {
-        return false;
-    }
-    if (src0->type != GGML_TYPE_F32 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
-        return false;
-    }
-    if (src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1) {
-        return false;
-    }
-    const int64_t k  = src0->ne[0];
-    const int64_t m  = src0->ne[1];
-    const int64_t nt = src1->ne[1];
-    if (m > 256 || nt < mach1_pp_min() || src1->ne[0] != k) {
-        return false;
-    }
-    if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) {
-        return false;
-    }
-    cudaStream_t stream = ctx.stream();
-
-    // one-time f16 mirror of the weight, keyed by its device address (weights
-    // are load-time-stable; a reload drops the whole process in every lane
-    // this runs in)
-    static std::map<const void *, const half *> wmap;
-    static std::mutex wmu;
-    const half * w16 = nullptr;
-    {
-        std::lock_guard<std::mutex> lk(wmu);
-        auto it = wmap.find(src0->data);
-        if (it != wmap.end()) {
-            w16 = it->second;
-        }
-    }
-    if (w16 == nullptr) {
-        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-        if (cudaStreamIsCapturing(stream, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
-            cudaGetLastError();
-            return false;   // first sight mid-capture: fall through, mirror later
-        }
-        half * w = nullptr;
-        if (cudaMalloc(&w, (size_t) k*m*sizeof(half)) != cudaSuccess) {
-            cudaGetLastError();
-            return false;
-        }
-        const int64_t total = k*m;
-        mach1_launch(mach1_rt_u16_kernel,
-            ggml_cuda_kernel_launch_params(
-                dim3((unsigned) ((total + 255)/256), 1, 1), dim3(256, 1, 1), 0, stream),
-            (const float *) src0->data, w, total);
-        std::lock_guard<std::mutex> lk(wmu);
-        wmap[src0->data] = w;
-        w16 = w;
-    }
-
-    mach1_pplow_mark("skinny mm", (int) nt);
-    if (mach1_debug_on()) {
-        static std::once_flag once;
-        std::call_once(once, []() {
-            fprintf(stderr, "mach1: PP skinny f32 mm -> f16 GemmEx ENGAGED\n");
-        });
-    }
-
-    ggml_cuda_pool_alloc<half> b16_alloc(ctx.pool(), (size_t) k*nt);
-    half * b16 = b16_alloc.get();
-    mach1_timed(stream, "skinny_b16cvt", [&]() {
-        const int64_t total = k*nt;
-        mach1_launch(mach1_rt_u16_kernel,
-            ggml_cuda_kernel_launch_params(
-                dim3((unsigned) ((total + 255)/256), 1, 1), dim3(256, 1, 1), 0, stream),
-            (const float *) src1->data, b16, total);
-    });
-    mach1_timed(stream, "skinny_gemm", [&]() {
-        const cublasHandle_t cbh = mach1_cublas(2, ((int64_t) m << 40) | (nt << 20) | k);
-        CUBLAS_CHECK(cublasSetStream(cbh, stream));
-        const float onef = 1.0f, zerof = 0.0f;
-        CUBLAS_CHECK(cublasGemmEx(cbh, CUBLAS_OP_T, CUBLAS_OP_N,
-            (int) m, (int) nt, (int) k,
-            &onef,  w16, CUDA_R_16F, (int) k,
-                    b16, CUDA_R_16F, (int) k,
-            &zerof, dst->data, CUDA_R_32F, (int) m,
-            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-    });
-    return true;
-}
-
 // Fused decode-path RT op (nt == 1): one kernel for u -> walk/apply -> out.
 // Measured (H200, GGML_MACH1_TIME, 127 decode tokens): 250 RT ops per token,
 // and the separate rt_u/rt_out stages average 12.6/14.5 us per call for ~2 us
@@ -5839,7 +5741,6 @@ static void mach1_fold_mmvf(ggml_backend_cuda_context & ctx, const half * W,
     dst.ne[0] = rows;  dst.ne[1] = 1;           dst.ne[2] = 1; dst.ne[3] = 1;
     dst.nb[0] = 4;     dst.nb[1] = 4*rows;      dst.nb[2] = dst.nb[1]; dst.nb[3] = dst.nb[1];
     dst.data  = out;
-    dst.op_params[0] = GGML_PREC_DEFAULT;
     dst.src[0] = &src0;
     dst.src[1] = &src1;
 
@@ -7182,7 +7083,6 @@ void ggml_cuda_op_mach1_rt_mm(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 // and one small decode launch prices at 3.69 us (the LAUNCH_PROBE receipt).
 // Values are the same fp32 operations in the same order as the nodes it
 // replaces - see the TAIL block in mach1_tc_fwht_apply.
-void mach1_diag_note(const char * key);   // defined in ggml-cuda.cu
 
 static bool mach1_rt_tail_disjoint(const ggml_tensor * a, const ggml_tensor * b) {
     if (a == nullptr || b == nullptr || a->data == b->data) {
@@ -7357,9 +7257,6 @@ int ggml_cuda_mach1_rt_tail_fuse(ggml_backend_cuda_context & ctx, const ggml_cgr
 
     tail.dst = out;
     ggml_cuda_op_mach1_rt_mm(ctx, rt, nullptr, nullptr, &tail);
-    // per-step fold count (GGML_MACH1_TIME >= 2): the marker only proves that
-    // ONE site engaged, and the wall delta only reads if every site did
-    mach1_diag_note(mul != nullptr ? "rttail:shexp" : "rttail:residual");
     if (mach1_debug_on()) {
         static std::once_flag once_res;
         static std::once_flag once_glu;
@@ -16753,7 +16650,6 @@ static int64_t mach1_gdn_nt_cap() {
 // was the second glue-window form (see the form A/B note at the matcher), and
 // with both forms matched it engages on every GDN layer. It stays opt-in
 // until a throughput receipt beats level 2.
-void mach1_diag_note(const char * key);   // defined in ggml-cuda.cu
 
 static int mach1_gdn_full_level() {
     static const int lvl = mach1_env_int("GGML_MACH1_GDN_FULL", 2);
@@ -17448,11 +17344,9 @@ int ggml_cuda_mach1_gdn_proj_fuse(ggml_backend_cuda_context & ctx, const ggml_cg
     memcpy(&s2v, sc2->op_params, sizeof(float));
     if (s1v != 1.0f || s2v != 1.0f ||
         sc1->data != sc1->src[0]->data || sc2->data != sc2->src[0]->data) {
-        mach1_diag_note("g3bail_scale");
         return 0;   // a reset eval: run unfused
     }
     if (gre->ne[1] != 0 || cpe->ne[1] != 0) {
-        mach1_diag_note("g3bail_nrs");
         return 0;   // the n_rs > n_seqs shape: run unfused
     }
 
@@ -17460,15 +17354,12 @@ int ggml_cuda_mach1_gdn_proj_fuse(ggml_backend_cuda_context & ctx, const ggml_cg
     // every pointer this fold substitutes
     mach1_gdn_full_m mm;
     if (!mach1_gdn_full_match(cgraph, node_idx + o_core, lvl, mm)) {
-        mach1_diag_note("g3bail_corematch");
         return 0;
     }
     if (!mm.conv_in_kernel) {
-        mach1_diag_note("g3bail_convinkernel");
         return 0;
     }
     if (mm.p.beta != mmb || mm.p.alpha != mma) {
-        mach1_diag_note("g3bail_betaalpha");
         return 0;
     }
     const ggml_tensor * cx = mm.cv->src[0];
@@ -17477,19 +17368,16 @@ int ggml_cuda_mach1_gdn_proj_fuse(ggml_backend_cuda_context & ctx, const ggml_cg
         cat->src[0]->op != GGML_OP_RESHAPE || cat->src[0]->src[0] != gr2 ||
         cat->src[1]->op != GGML_OP_TRANSPOSE ||
         gr2->src[0]->type != GGML_TYPE_F32 || gr2->src[1]->type != GGML_TYPE_I32) {
-        mach1_diag_note("g3bail_catchain");
         return 0;
     }
     // the update CPY: dst aliases the conv cache row, source is the tap-1..3
     // view of the concat - the shift kernel reproduces it exactly
     if (upd->src[0] == nullptr || upd->src[0]->op != GGML_OP_VIEW ||
         upd->src[0]->src[0] != cat || upd->data == nullptr) {
-        mach1_diag_note("g3bail_upd");
         return 0;
     }
     const int64_t C = cat->ne[1];
     if (cat->ne[0] != 4 || upd->ne[0] != 3*C || 2*mm.p.S*mm.p.Hk + mm.p.S*mm.p.Hv != C) {
-        mach1_diag_note("g3bail_shape");
         return 0;
     }
 
@@ -17501,7 +17389,6 @@ int ggml_cuda_mach1_gdn_proj_fuse(ggml_backend_cuda_context & ctx, const ggml_cg
             continue;
         }
         if ((t->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || (t->flags & GGML_TENSOR_FLAG_OUTPUT)) {
-            mach1_diag_note("g3bail_flags");
             return 0;
         }
         int uses = 0;
@@ -17513,7 +17400,6 @@ int ggml_cuda_mach1_gdn_proj_fuse(ggml_backend_cuda_context & ctx, const ggml_cg
             }
         }
         if (uses != ggml_node_get_use_count(cgraph, nn)) {
-            mach1_diag_note("g3bail_usecount");
             return 0;
         }
     }
@@ -19866,10 +19752,6 @@ bool ggml_cuda_mach1_supported(const ggml_tensor *) {
     return false;
 }
 
-bool ggml_cuda_mach1_skinny_mm(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, ggml_tensor *) {
-    return false;
-}
-
 int ggml_cuda_mach1_exp_ffn_reject_line() {
     return 0;
 }
@@ -19930,3 +19812,39 @@ bool ggml_cuda_mach1_gated_rt(ggml_backend_cuda_context &, ggml_tensor * dst, co
 }
 
 #endif
+
+// the decode regions of mach1 graphs that run as fused kernels, the number of nodes to skip or 0
+int ggml_cuda_mach1_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
+    if (!ctx.stream_context().concurrent_events.empty()) {
+        return 0;
+    }
+    int n = 0;
+    switch (cgraph->nodes[i]->op) {
+        case GGML_OP_MACH1_EXP_MM:
+            return ggml_cuda_mach1_exp_ffn_fuse(ctx, cgraph, i);
+        case GGML_OP_MACH1_D4_MM:
+            if ((n = ggml_cuda_mach1_d4_ffn_fuse(ctx, cgraph, i))) {
+                return n;
+            }
+            return ggml_cuda_mach1_d4_pair_fuse(ctx, cgraph, i);
+        case GGML_OP_MACH1_RT_MM:
+            if ((n = ggml_cuda_mach1_shexp_fuse(ctx, cgraph, i)) || (n = ggml_cuda_mach1_vtiled_fuse(ctx, cgraph, i)) ||
+                (n = ggml_cuda_mach1_qkv_fuse(ctx, cgraph, i))) {
+                return n;
+            }
+            return ggml_cuda_mach1_rt_tail_fuse(ctx, cgraph, i);
+        case GGML_OP_CONT:
+            return ggml_cuda_mach1_xperm_fuse(ctx, cgraph, i);
+        case GGML_OP_MUL_MAT:
+            return ggml_cuda_mach1_gdn_proj_fuse(ctx, cgraph, i);
+        case GGML_OP_GET_ROWS:
+            return ggml_cuda_mach1_gdn_full_fuse(ctx, cgraph, i);
+        case GGML_OP_L2_NORM:
+            if ((n = ggml_cuda_mach1_gdn_fuse(ctx, cgraph, i))) {
+                return n;
+            }
+            return ggml_cuda_mach1_gdn_prep_fuse(ctx, cgraph, i);
+        default:
+            return 0;
+    }
+}

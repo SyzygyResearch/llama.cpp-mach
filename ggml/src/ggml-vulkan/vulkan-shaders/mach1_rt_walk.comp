@@ -1,20 +1,8 @@
 #version 450
 
-// Mach-1 rotated NE spine (payload v3), phase 2: v[:, t] = hatWr @ u[:, t] via
-// the K=4 V=2 bitshift trellis (64 int16 words per 16x16 tile, 8 fresh bits
-// per step, quantlut_sym tlut [512,2]). Grid: x = tile-rows (m/16),
-// z = tokens. One thread per tile column (up to 256 for the 4096-wide
-// out_proj); the tile is re-walked per token (decode has one token).
-//
-// DIRECT-WINDOW states (verified bit-identical to the reference's serial
-// shift-register walk on the shipped payload): the register state at step j
-// is the 16-bit window of the tile's MSB-first stream STARTING at bit
-// (K*V)*j, wrapping at the tile end. K*V = 8 here, so every state is a
-// BYTE-aligned window — state j is just the big-endian u16 at byte offset j.
-// A 16-bit word of the stream is the LE-loaded uint16 verbatim, so state j is
-// word[j/2] for even j and (word[j/2] << 8 | word[j/2 + 1] >> 8) for odd j.
-// No serial dependency: all 8 states of a tile row (and their LUT gathers)
-// are independent, so the loads pipeline instead of serializing.
+// Rotated matmul step 2: v[:, t] = W u[:, t] with the K=4 V=2 bitshift trellis (64 int16 words per 16x16 tile, F16 tlut [512,2]).
+// Grid: x = tile rows (m/16), z = tokens, one thread per tile column. Each tile is decoded again for each token.
+// State j is the 16-bit window at stream byte j: word[j/2] for even j, (word[j/2] << 8 | word[j/2 + 1] >> 8) for odd j.
 
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
@@ -61,7 +49,7 @@ void main() {
         }
 
         for (uint ri = 0; ri < 16u; ++ri) {
-            // row ri covers stream bytes [8*ri, 8*ri+8] -> words [4*ri, 4*ri+4]
+            // row ri reads stream bytes [8*ri, 8*ri+8], i.e. words [4*ri, 4*ri+4]
             uint w[5];
             [[unroll]] for (uint q = 0; q < 5u; ++q) {
                 w[q] = uint(trellis[tw + ((4u*ri + q) & 63u)]);   // only q=4,ri=15 wraps
@@ -77,12 +65,10 @@ void main() {
             float v0[8], v1[8];
             [[unroll]] for (uint j = 0; j < 8u; ++j) {
                 const uint row = (ph[j] >> 6) & 511u;
-                // tlut ships pre-rounded to fp16 (the reference rounds hatWr to
-                // fp16 anyway, and rounding is idempotent) -> half the LUT bytes
                 v0[j] = float(tlut[2u*row + 0u]);
                 v1[j] = float(tlut[2u*row + 1u]);
             }
-            // same accumulation order as the serial walk: per state, w0 then w1
+            // accumulate in the CPU op order: per state, w0 then w1
             float acc = 0.0f;
             [[unroll]] for (uint j = 0; j < 8u; ++j) {
                 float a0 = v0[j];

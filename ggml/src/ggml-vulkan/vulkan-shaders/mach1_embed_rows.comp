@@ -1,8 +1,6 @@
 #version 450
 
-// Mach-1 int3 asymmetric grouped embedding gather (see ggml_mach1_embed_rows).
-// One invocation per (token, group): W = mn + q3 * max(mx - mn, 1e-8)/7, fp32,
-// with the q*step product rounded before the add (reference decode order).
+// int3 grouped embedding gather: W = mn + q * max(mx - mn, 1e-8)/7, one invocation per (token, group).
 
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_control_flow_attributes : require
@@ -53,7 +51,7 @@ void main() {
         }
         nbits -= 3u;
         const uint qv = (acc >> nbits) & 0x7u;
-        // keep the reference's two-rounding order (no mul+add contraction)
+        // round q*step before the add, like the CPU op (no fused multiply-add)
         precise float prod = float(qv) * step;
         dst[obase + t] = mnf + prod;
     }

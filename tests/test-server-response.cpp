@@ -56,7 +56,7 @@ int main() {
     assert_result(responses.recv(ids), 2, "two-b");
     assert(!responses.recv_with_timeout({ 99 }, 0));
 
-    // The existing scalar path remains available for the default-off control arm.
+    // single results still go through the scalar path
     responses.send(make_result(1, "scalar"));
     assert_result(responses.recv(1), 1, "scalar");
 

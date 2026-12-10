@@ -1,7 +1,7 @@
 # llama.cpp-mach1
 
-A fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) that runs **Mach-1** and **Mach-2** models.
-Get the model from [SyzygyResearch/Mach-1-Additive-35B-GGUF](https://huggingface.co/SyzygyResearch/Mach-1-Additive-35B-GGUF), or see [Mach-2-Additive-Medium](#mach-2-additive-medium).
+A fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) that runs **Mach-1**, **Mach-2** and **Majorana-1** models.
+Get the model from [SyzygyResearch/Mach-1-Additive-35B-GGUF](https://huggingface.co/SyzygyResearch/Mach-1-Additive-35B-GGUF), or see [Mach-2-Additive-Medium](#mach-2-additive-medium) and [Majorana-1](#majorana-1).
 
 ## Quick start
 
@@ -80,9 +80,25 @@ The multimodal variant pairs the same language GGUF with a projector file — ge
 - Sample at temperature 1.0, top_p 0.95, top_k 20, or the model can loop.
 - The fast decode path is CUDA. AMD builds with HIP run the codec ops on the CPU.
 
+## Majorana-1
+
+[SyzygyResearch/Majorana-1-GGUF](https://huggingface.co/SyzygyResearch/Majorana-1-GGUF) is Inkling-2-Mini at 1.716 bits per weight: one 5.71 GB file. Build with CUDA, then:
+
+```sh
+# interactive chat
+./build/bin/llama-cli -hf SyzygyResearch/Majorana-1-GGUF -ngl 99 -fa on -c 32768 --temp 1.0
+
+# OpenAI-compatible server
+./build/bin/llama-server -hf SyzygyResearch/Majorana-1-GGUF -ngl 99 -fa on -c 32768 --jinja --temp 1.0
+```
+
+- The fast decode path is CUDA, tuned for Ampere, Hopper and Blackwell. Other backends run the codec ops on the CPU.
+- Speculative decoding works with Inkling-2-Mini's DSpark drafter: export it as in [docs/speculative.md](docs/speculative.md#dspark-draft-dspark), then add `-md Inkling-2-Mini-DSpark.gguf --spec-type draft-dspark --spec-draft-n-max 3`.
+- Sample at temperature 1.0. The chat template is stored in the GGUF.
+
 ## Notes
 
-- Mach-1 and Mach-2 checkpoints need these builds — stock llama.cpp cannot load them, and `llama-quantize` refuses them by design (the weights are already packed code streams).
+- Mach-1, Mach-2 and Majorana-1 checkpoints need these builds — stock llama.cpp cannot load them, and `llama-quantize` refuses them by design (the weights are already packed code streams).
 - Codec details and the backend support matrix are in [docs/mach1.md](docs/mach1.md).
 - Everything else works as in [upstream llama.cpp](https://github.com/ggml-org/llama.cpp); see its README for the full tool and server documentation.
 

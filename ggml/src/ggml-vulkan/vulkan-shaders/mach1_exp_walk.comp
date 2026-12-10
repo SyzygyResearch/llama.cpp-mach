@@ -1,27 +1,10 @@
 #version 450
 
-// Mach-1 expert tier, phase 2: v[:, pair] += Wunit_e @ u[:, pair] via the
-// bitshift trellis (quantlut_sym). Grid: x = tile-rows (m/16), z = groups
-// (workgroups of empty groups exit immediately). One thread per tile column;
-// the tail-biting L=16 walk decodes each 16x16 tile and dots it against the
-// group's tokens (re-walked per token; generation has one token per group).
-//
-// Two compiled variants:
-//   default    — payload v2: V=2, K=2 kept / K=1 demoted, tlut F32 [512,2],
-//                row = (p>>6)&511
-//   MACH1_V8   — payload v3: V=8, K=1.5 (24 words/tile, 12 fresh bits/step),
-//                tlut F16 [32768,8] (pre-rounded at export — the decode spec
-//                rounds hatWr to fp16 anyway, so it is bit-exact and halves
-//                the gather), row = p&0x7FFF, per-tile wave_gamma applied
-//                after the fp16 round (binding 5; expert row = orig id from
-//                the group table), no demoted tier
-//
-// DIRECT-WINDOW states: the shift register after step i holds exactly the
-// 16-bit window of the tile's MSB-first stream starting at bit step*i
-// (wrapping) — verified bit-identical to the reference's serial walk on the
-// shipped payloads. steps*step == words*16, so the bit offset never needs a
-// modulo and only the word pair wraps. Every step is independent, so the LUT
-// gathers pipeline instead of serializing behind the register shift.
+// Expert matmul step 3: v[:, pair] = W_e u[:, pair] with the tail-biting L=16 bitshift trellis, one thread per 16x16 tile column.
+// Grid: x = tile rows (m/16), z = groups. Each tile is decoded again for each pair of the group.
+// Default: V=2, K=2 kept / K=1 demoted, F32 tlut [512,2], row = (p>>6)&511.
+// MACH1_V8: V=8, K=1.5 (24 words per tile, 12 bits per step), F16 tlut [32768,8], row = p&0x7FFF, wave_gamma per tile, no demoted tier.
+// The state after step i is the 16-bit window of the MSB-first tile stream at bit step*i (wrapping), so all steps are independent.
 
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
@@ -73,7 +56,7 @@ void main() {
     const uint step     = 12u;
     const uint STEPS    = 32u;
     const uint tbase    = g*ntiles*words + (tr*tiles_y)*words;
-    // per-tile wave gamma: last anti-diagonal wavefront writing tile (tr, tid)
+    // wave gamma of tile (tr, tid): the last anti-diagonal wavefront that writes it
     const uint e_orig   = uint(scr_i[2u*n_groups + g]);
     const uint Mb       = m / 16u;
     float gsc = 0.0f;
@@ -91,13 +74,6 @@ void main() {
     const uint tbase    = ei*ntiles*words + (tr*tiles_y)*words;
 #endif
 
-    // MEASURED (2026-08-03, M4 Pro): blocking pairs 2-at-a-time to halve the
-    // per-pair tile decode is 3x SLOWER on prefill (21.7 vs 64.8 tok/s @1547
-    // tok) and 34% slower on decode — the second partial[16] accumulator
-    // doubles the indexed-array footprint, which spills to private memory and
-    // collapses occupancy. Amortizing the decode across a group's pairs needs
-    // a decomposition change (one thread per output row + subgroup reduction),
-    // not extra accumulators. Left one pair per iteration.
     for (uint q = 0; q < uint(cnt); ++q) {
         const uint p = uint(scr_i[4u*n_groups + off + q]);
 
@@ -109,7 +85,6 @@ void main() {
             const uint tw = tbase + tid*words;
             const uint ub = u_off + p*n + tid*16u;
             for (uint i = 0; i < STEPS; ++i) {
-                // direct-window state: 16 bits at stream bit step*i (wrapping)
                 const uint b   = step*i;
                 const uint wi  = b >> 4;
                 const uint o   = b & 15u;
@@ -130,11 +105,10 @@ void main() {
                 const uint ci  = (8u*i) & 15u;
                 float dotp = 0.0f;
                 [[unroll]] for (uint c = 0; c < 8u; ++c) {
-                    // tlut is pre-rounded fp16 (bit-exact vs rounding here);
-                    // wave gamma then multiplies in fp32 (reference op order)
+                    // the fp16 tlut value is scaled by wave gamma in fp32, like the CPU op
                     float vv = float(tlut[8u*row + c]);
                     if (c == 0u && (ph & 0x8000u) != 0u) {
-                        vv = -vv;                 // exact in fp16 (sign bit)
+                        vv = -vv;
                     }
                     dotp += (vv * gsc) * scr_f[ub + ci + c];
                 }

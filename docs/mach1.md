@@ -17,7 +17,7 @@ failure).
 
 ## The ops
 
-Eight ops carry the fork. Full contracts (shapes, bit layouts, exact op
+Twelve ops carry the fork. Full contracts (shapes, bit layouts, exact op
 order) are in the comments in `ggml/include/ggml.h`; one line each:
 
 | Op | What it computes |
@@ -29,6 +29,10 @@ order) are in the comments in `ggml/include/ggml.h`; one line each:
 | `GGML_OP_MACH1_RT_MM` | dense matmul with the same trellis/LUT/Hadamard machinery as `EXP_MM` but a single dense tensor |
 | `GGML_OP_MACH1_HEAD_MM` | lm_head matmul from int5 group-64 codes |
 | `GGML_OP_MACH1_EMBED_GATHER` | lossless nibble-LUT embedding gather (reproduces the source bf16 bit patterns exactly) |
+| `GGML_OP_MACH1_DA_MM` | dense additive trellis matmul over a stack of trellis-coded blocks |
+| `GGML_OP_MACH1_INT_MM` | grouped asymmetric integer matmul |
+| `GGML_OP_MACH1_DA_EMBED` | embedding row gather from additive trellis codes |
+| `GGML_OP_MACH1_D4_MM` | routed-expert matmul over D4 trellis payloads |
 | `GGML_OP_ARGMAX_MASKED` | argmax along rows excluding up to 15 fixed column indices; the backend half of masked-greedy sampling |
 
 Decode is deterministic by construction: the kernels reproduce the release
@@ -39,9 +43,10 @@ weights on every conforming backend.
 
 | Backend | Coverage |
 |---|---|
-| CUDA | all eight ops, plus graph fusion: multi-op regions of the decode graph (`gdn_full`, `shexp_gu`, `qkvzb`, `exp_mega`) are matched and replaced by fused kernels. This is the performance path. |
-| Vulkan | all seven `MACH1_*` ops via 12 compute shaders (the expert and dense trellis matmuls are multi-pass: walk / u / out). No fusion. `ARGMAX_MASKED` has no Vulkan kernel; the scheduler places it elsewhere. |
-| CPU | vectorised reference implementations of all eight ops (AVX-512, AVX2, NEON), used both stand-alone and as the test oracle. |
+| CUDA | all twelve ops, plus graph fusion: multi-op regions of the decode graph (`gdn_full`, `shexp_gu`, `qkvzb`, `exp_mega`) are matched and replaced by fused kernels. This is the performance path. |
+| Vulkan | all eleven `MACH1_*` ops (the expert and dense trellis matmuls are multi-pass: walk / u / out). No fusion. `ARGMAX_MASKED` has no Vulkan kernel; the scheduler places it elsewhere. |
+| Metal | `RT_MM`, `HEAD_MM`, `EMBED_GATHER`, `DA_MM`, `INT_MM`, `DA_EMBED`, `D4_MM`; the scheduler places the other ops on the CPU. |
+| CPU | vectorised reference implementations of all twelve ops (AVX-512, AVX2, NEON), used both stand-alone and as the test oracle. |
 
 Certified bit-exact greedy streams are CUDA and CPU only. Vulkan output is
 correct to op-test tolerances but is not certified stream-identical.
@@ -63,7 +68,7 @@ Three checks, cheapest first:
 3. **Fusion census.** Run decode with `GGML_MACH1_TIME=1` and check the
    kernel census for `gdn_full`, `shexp_gu`, `qkvzb`, `exp_mega`. If they
    are missing, the fused regions are not engaging and decode will be much
-   slower than it should be (see REBASE.md).
+   slower than it should be.
 
 ## Environment variables
 

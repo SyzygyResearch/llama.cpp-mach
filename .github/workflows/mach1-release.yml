@@ -1,22 +1,4 @@
-# Prebuilt binaries for the mach1 fork.
-#
-# Self-contained on purpose: upstream's release.yml stays untouched so it
-# never conflicts on a rebase (see REBASE.md). It also carries jobs this fork
-# has no use for. The build steps here are copied from the upstream jobs that
-# are known to work in this tree.
-#
-# GPU archives only, for now. The CPU path is a vectorised reference
-# implementation (AVX-512 / AVX2 / NEON) and sits roughly 3x behind Q4_K_M
-# decode on AVX2 hosts and ~5x on AVX-512 ones (see README.md), so a CPU-only
-# archive would underwhelm next to what people expect from llama.cpp CPU
-# numbers. TODO: decide whether to publish a CPU archive anyway now that the
-# walk is vectorised. macOS is served by a Vulkan build through MoltenVK
-# (there are no Metal codec kernels), which needs a MoltenVK SDK step nobody
-# has exercised here yet - Mac users build from source for now, per the
-# README.
-#
-#
-# Tagging follows the upstream-build + fork-sha convention (see RELEASE.md):
+# Prebuilt CUDA and Vulkan binaries, published on a mach1-* tag:
 #   git tag mach1-main-b<upstream build number>-<short sha> && git push origin <tag>
 name: mach1 release
 
@@ -70,7 +52,7 @@ jobs:
             -DCMAKE_INSTALL_RPATH='$ORIGIN' \
             -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
             -DGGML_CUDA=ON \
-            -DCMAKE_CUDA_ARCHITECTURES="75;80;86;89;90" \
+            -DCMAKE_CUDA_ARCHITECTURES="${{ matrix.cuda == '12.4.1' && '75;80;86;89;90' || '75;80;86;89;90;100;120' }}" \
             -DCMAKE_EXE_LINKER_FLAGS=-Wl,--allow-shlib-undefined \
             ${{ env.COMMON_CMAKE_ARGS }}
           cmake --build build --config Release -j $(nproc)
@@ -119,7 +101,7 @@ jobs:
     runs-on: windows-2022
     strategy:
       matrix:
-        cuda: ['12.4']
+        cuda: ['12.4', '13.1']
     steps:
       - uses: actions/checkout@v6
       - name: Install CUDA toolkit
@@ -136,7 +118,7 @@ jobs:
             -DGGML_NATIVE=OFF ^
             -DLLAMA_BUILD_UI=OFF ^
             -DGGML_CUDA=ON ^
-            -DCMAKE_CUDA_ARCHITECTURES="75;80;86;89;90"
+            -DCMAKE_CUDA_ARCHITECTURES="${{ matrix.cuda == '12.4' && '75;80;86;89;90' || '75;80;86;89;90;100;120' }}"
           set /A NINJA_JOBS=%NUMBER_OF_PROCESSORS%-1
           cmake --build build --config Release -j %NINJA_JOBS%
       - name: Pack
@@ -215,6 +197,6 @@ jobs:
             ./llama-cli -hf SyzygyResearch/Mach-1-Additive-35B-GGUF
             ```
 
-            Mach-1 checkpoints need these builds - stock llama.cpp cannot load them.
+            Mach-1, Mach-2 and Majorana-1 checkpoints need these builds - stock llama.cpp cannot load them.
             Do not mix these `ggml-*` libraries with a stock llama.cpp build.
           files: ./artifacts/*

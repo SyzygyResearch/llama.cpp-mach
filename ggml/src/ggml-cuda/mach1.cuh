@@ -29,15 +29,6 @@ void ggml_cuda_op_mach1_da_embed(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
 bool ggml_cuda_mach1_supported(const ggml_tensor * op);
 
-// skinny stock-op GEMM lane (GGML_MACH1_SKINNY_MM=1): F32xF32 mul_mats with
-// <= 256 output rows at nt >= mach1_pp_min() (256; 128 under PPLOW, never
-// below 64) run as one-time-f16-mirrored weight x per-call f16 activations
-// through the per-shape-handle GemmEx path instead of the sgemm fallback
-// (prefill2k census: 673 us vs q4_K's 128 for the same shape). Prefill-only by
-// the nt gate, so decode numerics are untouched. Returns false to fall through.
-bool ggml_cuda_mach1_skinny_mm(ggml_backend_cuda_context & ctx,
-                               const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
-
 // whole-layer expert FFN fusion (GGML_MACH1_EXP_FFN=1): matcher + executor
 // for the expert subgraph starting at a MACH1_EXP_MM node, returns the number
 // of nodes to skip or 0
@@ -100,3 +91,6 @@ void ggml_cuda_mach1_rt_multi_reset(int device);
 
 bool ggml_cuda_mach1_gated_rt(ggml_backend_cuda_context & ctx, ggml_tensor * rt, const ggml_tensor * gs,
                               const ggml_tensor * go);
+
+// the decode regions of mach1 graphs that run as fused kernels, the number of nodes to skip or 0
+int ggml_cuda_mach1_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);

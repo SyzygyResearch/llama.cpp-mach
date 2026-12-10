@@ -1,9 +1,7 @@
 #version 450
 
-// Mach-1 transform-free Lloyd bitshift-trellis GEMM (see ggml_mach1_ne_mm).
-// One thread per output row x token-tile: the L=12 register walk decodes the
-// row once per tile of up to 8 tokens, accumulating dots on the fly.
-// W[r,t] = f32(lut[chunk(r)][state]) * f32(gscale[r][t/128]).
+// Bitshift trellis matmul: W[r,t] = lut[chunk(r)][state] * gscale[r][t/128].
+// One thread per (output row, tile of up to 8 tokens); the L=12 walk decodes the row once per tile.
 
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_control_flow_attributes : require

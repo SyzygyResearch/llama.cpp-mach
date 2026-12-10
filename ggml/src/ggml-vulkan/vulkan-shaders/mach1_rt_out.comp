@@ -1,9 +1,7 @@
 #version 450
 
-// Mach-1 rotated NE spine (payload v3), phase 3: y[:, t] = sv ⊙ H_m(v[:, t]).
-// One workgroup per token; FWHT in shared memory (m up to 8192 = 32 KB shared,
-// gated by supports_op on maxComputeSharedMemorySize). sv is F32 with the
-// per-matrix F32 Wscale folded in at export.
+// Rotated matmul step 3: y[:, t] = sv * H_m(v[:, t]), sv holds the matrix scale.
+// One workgroup per token, FWHT in shared memory (m up to 8192 floats = 32 KB).
 
 #extension GL_EXT_control_flow_attributes : require
 

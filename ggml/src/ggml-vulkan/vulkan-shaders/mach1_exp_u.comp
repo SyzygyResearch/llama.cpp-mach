@@ -1,8 +1,7 @@
 #version 450
 
-// Mach-1 expert tier, phase 1: u = H_n(su_e ⊙ x) per (slot, token) pair.
-// One workgroup per pair; FWHT in shared memory (orthonormal, single final
-// division by sqrt(n)). u is stored pair-major at u_off in the f32 scratch.
+// Expert matmul step 2: u = H_n(su_e * x) per (slot, token) pair, stored pair-major at u_off.
+// One workgroup per pair, orthonormal FWHT in shared memory (one division by sqrt(n) at the end).
 
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_control_flow_attributes : require
@@ -28,8 +27,7 @@ layout(binding = 3) buffer FBuf { float scr[]; };
 shared float sh[2048];
 
 void main() {
-    // 2D grid (x = slot, y = token) so no dispatch dimension exceeds
-    // max(n_used, n_tok) — stays under the spec-minimum 65535 limit
+    // 2D grid (x = slot, y = token) keeps each dispatch dimension under 65535
     const uint s   = gl_WorkGroupID.x;
     const uint t   = gl_WorkGroupID.y;
     const uint p   = t*n_used + s;

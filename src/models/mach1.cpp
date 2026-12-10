@@ -167,7 +167,7 @@ void llama_model_mach1::load_arch_tensors(llama_model_loader & ml) {
             m1l.tlut     = shared_at(m1_tlut,     tn(LLM_TENSOR_MACH1_TLUT),                il);
         }
 
-        const int64_t n_ff_exp   = hparams.n_ff_exp ? hparams.n_ff_exp : n_ff / n_expert_used;
+        const int64_t n_ff_exp   = hparams.n_ff_exp() ? hparams.n_ff_exp() : n_ff / n_expert_used;
         const int64_t n_ff_shexp = hparams.n_ff_shexp ? hparams.n_ff_shexp : n_ff;
         const int64_t n_v_heads  = hparams.ssm_dt_rank;
         const int64_t head_v_dim = hparams.ssm_d_state;
@@ -347,9 +347,6 @@ llama_model_mach1::graph::graph(const llama_model_mach1 & model, const llm_graph
 
     GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
 
-    int sections[4];
-    std::copy(std::begin(hparams.rope_sections), std::begin(hparams.rope_sections) + 4, sections);
-
     ggml_tensor * cur;
     ggml_tensor * inpL;
 
@@ -375,10 +372,10 @@ llama_model_mach1::graph::graph(const llama_model_mach1 & model, const llm_graph
         if (hparams.is_recr(il)) {
             cur = build_layer_attn_linear(inp->get_recr(), cur, il);
         } else {
-            cur = build_layer_attn(inp->get_attn(), cur, inp_pos, sections, il);
+            cur = build_layer_attn(inp->get_attn(), cur, inp_pos, il);
         }
 
-        if (il == n_layer - 1 && inp_out_ids && cparams.embeddings_nextn_masked) {
+        if (il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
             cur   = ggml_get_rows(ctx0, cur, inp_out_ids);
             inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
         }
@@ -409,7 +406,7 @@ llama_model_mach1::graph::graph(const llama_model_mach1 & model, const llm_graph
     cb(cur, "h_nextn", -1);
     res->t_h_nextn = cur;
 
-    if (!cparams.embeddings_nextn_masked && inp_out_ids) {
+    if (crop_after_nextn(inp_out_ids)) {
         cur = ggml_get_rows(ctx0, cur, inp_out_ids);
     }
 
@@ -485,7 +482,6 @@ ggml_tensor * llama_model_mach1::graph::build_layer_attn(
         llm_graph_input_attn_kv * inp,
         ggml_tensor *             cur,
         ggml_tensor *             inp_pos,
-        int *                     sections,
         int                       il) {
     const int64_t n_embd_head = hparams.n_embd_head_v();
     GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
@@ -527,17 +523,8 @@ ggml_tensor * llama_model_mach1::graph::build_layer_attn(
 
     Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
 
-    Qcur = ggml_rope_multi(
-            ctx0, Qcur, inp_pos, nullptr,
-            n_rot, sections, rope_type, n_ctx_orig, freq_base, freq_scale,
-            ext_factor, attn_factor, beta_fast, beta_slow
-            );
-
-    Kcur = ggml_rope_multi(
-            ctx0, Kcur, inp_pos, nullptr,
-            n_rot, sections, rope_type, n_ctx_orig, freq_base, freq_scale,
-            ext_factor, attn_factor, beta_fast, beta_slow
-            );
+    Qcur = build_rope(Qcur, inp_pos, il);
+    Kcur = build_rope(Kcur, inp_pos, il);
 
     cb(Qcur, "Qcur", il);
     cb(Kcur, "Kcur", il);
@@ -546,7 +533,7 @@ ggml_tensor * llama_model_mach1::graph::build_layer_attn(
     const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
 
     cur = build_attn(inp,
-                nullptr, nullptr, nullptr,
+                nullptr, nullptr,
                 Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
     cb(cur, "attn_pregate", il);
 
@@ -584,7 +571,7 @@ ggml_tensor * llama_model_mach1::graph::build_layer_attn_linear(
     ggml_tensor * qkv_mixed = qkvz.first;
     ggml_tensor * z         = qkvz.second;
 
-    ggml_tensor * beta = build_lora_mm(model.layers[il].ssm_beta, cur, model.layers[il].ssm_beta_s);
+    ggml_tensor * beta = build_lora_mm(model.layers[il].ssm_beta, cur);
     // the beta/alpha projections, gathered state and conv output are expanded
     // ahead of the deferred norm/gate chain so that chain sits contiguous in
     // the cgraph for the CUDA GDN-core matcher (ggml_cuda_mach1_gdn_fuse) -
@@ -596,7 +583,7 @@ ggml_tensor * llama_model_mach1::graph::build_layer_attn_linear(
     beta = ggml_sigmoid(ctx0, beta);
     cb(beta, "beta_sigmoid", il);
 
-    ggml_tensor * alpha = build_lora_mm(model.layers[il].ssm_alpha, cur, model.layers[il].ssm_alpha_s);
+    ggml_tensor * alpha = build_lora_mm(model.layers[il].ssm_alpha, cur);
     ggml_build_forward_expand(gf, alpha);
     alpha = ggml_reshape_3d(ctx0, alpha, num_v_heads, n_seq_tokens, n_seqs);
     cb(alpha, "alpha", il);
@@ -617,113 +604,17 @@ ggml_tensor * llama_model_mach1::graph::build_layer_attn_linear(
     const int64_t conv_kernel_size = conv_kernel->ne[0];
     const int64_t conv_channels    = d_inner + 2 * hparams.ssm_n_group * hparams.ssm_d_state;
 
-    static const int gdn_sgf = getenv("GGML_MACH1_GDN_SGF") != nullptr ?
-                               atoi(getenv("GGML_MACH1_GDN_SGF")) : 0;
-    // GGML_MACH1_NT32: widen the exact-B16 admission to the (16, 32] decode
-    // widths. GGML_MACH1_NTLO: widen it to [2, 16) (the indexed kernels are
-    // seq-general; B1 keeps the copying path - its draws were unstable under
-    // the indexed form). Same steady-state aliasing contract; B16 behavior
-    // unchanged.
-    static const bool nt32_on = getenv("GGML_MACH1_NT32") != nullptr &&
-                                atoi(getenv("GGML_MACH1_NT32")) != 0;
-    static const bool ntlo_on = getenv("GGML_MACH1_NTLO") != nullptr &&
-                                atoi(getenv("GGML_MACH1_NTLO")) != 0;
-    // GGML_MACH1_NTLOW (the main-line name) engages under either env, as in
-    // mach1.cu; NTLOW_MIN (floor 2) narrows only the NTLOW term, while NTLO
-    // alone admits all of [2, 16).
-    static const bool ntlow_on = ntlo_on || (getenv("GGML_MACH1_NTLOW") != nullptr &&
-                                 atoi(getenv("GGML_MACH1_NTLOW")) != 0);
-    static const int ntlow_min = getenv("GGML_MACH1_NTLOW_MIN") != nullptr ?
-                                 std::max(2, atoi(getenv("GGML_MACH1_NTLOW_MIN"))) : 2;
-    const bool sgf_seqs = n_seqs == 16 || (nt32_on && n_seqs > 16 && n_seqs <= 32) ||
-                          (ntlo_on && n_seqs >= 2 && n_seqs < 16) ||
-                          (ntlow_on && n_seqs >= ntlow_min && n_seqs < 16);
+    ggml_tensor * conv_input = build_conv_state(inp, conv_states_all, qkv_mixed, conv_kernel_size, conv_channels, il);
 
-    // level 2: the conv chain (gather + concat + conv + silu + state write)
-    // collapses into one indexed kernel under the same aliasing contract
-    const bool sgf_conv = gdn_sgf >= 2 && n_seq_tokens == 1 && sgf_seqs &&
-                          cparams.fused_gdn_ar && conv_kernel_size == 4;
-    ggml_tensor * conv_input = nullptr;
-    ggml_tensor * conv_idx_out = nullptr;
-    if (sgf_conv) {
-        const auto  * kv_state   = inp->mctx;
-        const int32_t rrow       = hparams.n_embd_r();
-        const int32_t rs_z       = kv_state->get_rs_z();
-        const uint32_t n_rs      = kv_state->get_n_rs();
-        const uint32_t rs_head   = kv_state->get_head();
-        ggml_tensor * rrows = ggml_reshape_2d(ctx0, conv_states_all, rrow, conv_states_all->ne[1]);
-        ggml_tensor * rzero = ggml_view_1d(ctx0, rrows,
-            (int64_t) rrow*(rs_z >= 0), rs_z*rrows->nb[1]*(rs_z >= 0));
-        ggml_build_forward_expand(gf, ggml_scale_inplace(ctx0, rzero, 0));
-        ggml_tensor * rextra = ggml_get_rows(ctx0, rrows, inp->s_copy_extra);
-        ggml_build_forward_expand(gf,
-            ggml_cpy(ctx0, rextra,
-                ggml_view_2d(ctx0, conv_states_all, rrow, (int64_t) n_rs - n_seqs,
-                    conv_states_all->nb[1], (rs_head + n_seqs)*conv_states_all->nb[1])));
-        ggml_tensor * x_new = qkv_mixed;
-        if (!ggml_is_contiguous(x_new)) {
-            x_new = ggml_cont(ctx0, x_new);
-        }
-        conv_idx_out = ggml_ssm_conv_idx(ctx0, rrows, conv_kernel,
-                                         inp->s_copy_main, x_new, (int32_t) rs_head, /*silu=*/true);
-        cb(conv_idx_out, "conv_output_silu", il);
-        ggml_build_forward_expand(gf, conv_idx_out);
-    } else {
-        conv_input = build_conv_state(inp, conv_states_all, qkv_mixed, conv_kernel_size, conv_channels, il);
-    }
-
-    // GDN_SGF: at fused single-token decode the delta-net op gathers its
-    // state rows through s_copy at load, deleting the materialized get_rows
-    // copy of the full state per layer per step. The zero and extra-state
-    // maintenance nodes build_rs would emit are kept identical. Aliasing
-    // contract: reads are rows s_copy[i], writes rows head+i; the fused form
-    // requires s_copy[i] == head+j only when i == j (true at steady-state
-    // decode; a forked/shuffled mapping must use the copying path).
-    // exact-B16 gate like the rest of the p16 stack: the B1 draws were
-    // unstable under the indexed form and B1 keeps the copying path
-    const bool sgf_on = gdn_sgf >= 1 && n_seq_tokens == 1 && sgf_seqs && cparams.fused_gdn_ar;
-    ggml_tensor * state;
-    if (sgf_on) {
-        const auto  * kv_state   = inp->mctx;
-        const int32_t state_size = hparams.n_embd_s();
-        const int32_t rs_z       = kv_state->get_rs_z();
-        const uint32_t n_rs      = kv_state->get_n_rs();
-        const uint32_t rs_head   = kv_state->get_head();
-        ggml_tensor * states = ggml_reshape_2d(ctx0, ssm_states_all, state_size, ssm_states_all->ne[1]);
-        ggml_tensor * state_zero = ggml_view_1d(ctx0, states,
-            (int64_t) state_size*(rs_z >= 0), rs_z*states->nb[1]*(rs_z >= 0));
-        ggml_build_forward_expand(gf, ggml_scale_inplace(ctx0, state_zero, 0));
-        ggml_tensor * states_extra = ggml_get_rows(ctx0, states, inp->s_copy_extra);
-        ggml_build_forward_expand(gf,
-            ggml_cpy(ctx0, states_extra,
-                ggml_view_2d(ctx0, ssm_states_all, state_size, (int64_t) n_rs - n_seqs,
-                    ssm_states_all->nb[1], (rs_head + n_seqs)*ssm_states_all->nb[1])));
-        gdn_state_rows = states;
-        gdn_state_idx  = inp->s_copy_main;
-        // shape-only stand-in for the shared asserts; the indexed op never reads it
-        state = ggml_reshape_4d(ctx0,
-            ggml_view_2d(ctx0, states, state_size, n_seqs, states->nb[1], rs_head*states->nb[1]),
-            head_v_dim, head_v_dim, num_v_heads, n_seqs);
-    } else {
-        gdn_state_rows = nullptr;
-        gdn_state_idx  = nullptr;
-        state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
-        state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
-        ggml_build_forward_expand(gf, state);
-    }
+    ggml_tensor * state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
+    state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
     cb(state, "state_predelta", il);
 
-    ggml_tensor * conv_output_silu;
-    if (sgf_conv) {
-        conv_output_silu = conv_idx_out;
-    } else {
-        ggml_tensor * conv_output_proper = ggml_ssm_conv(ctx0, conv_input, conv_kernel);
-        cb(conv_output_proper, "conv_output_raw", il);
+    ggml_tensor * conv_output_proper = ggml_ssm_conv(ctx0, conv_input, conv_kernel);
+    cb(conv_output_proper, "conv_output_raw", il);
 
-        conv_output_silu = ggml_silu(ctx0, conv_output_proper);
-        cb(conv_output_silu, "conv_output_silu", il);
-        ggml_build_forward_expand(gf, conv_output_silu);
-    }
+    ggml_tensor * conv_output_silu = ggml_silu(ctx0, conv_output_proper);
+    cb(conv_output_silu, "conv_output_silu", il);
 
     ggml_tensor * conv_qkv_mix = conv_output_silu;
 
@@ -756,12 +647,6 @@ ggml_tensor * llama_model_mach1::graph::build_layer_attn_linear(
 
     q_conv = ggml_l2_norm(ctx0, q_conv, eps_norm);
     k_conv = ggml_l2_norm(ctx0, k_conv, eps_norm);
-
-    if (num_k_heads != num_v_heads && (!cparams.fused_gdn_ar || !cparams.fused_gdn_ch)) {
-        GGML_ASSERT(num_v_heads % num_k_heads == 0);
-        q_conv = ggml_repeat_4d(ctx0, q_conv, head_k_dim, num_v_heads, n_seq_tokens, n_seqs);
-        k_conv = ggml_repeat_4d(ctx0, k_conv, head_k_dim, num_v_heads, n_seq_tokens, n_seqs);
-    }
 
     cb(q_conv, "q_conv_predelta", il);
     cb(k_conv, "k_conv_predelta", il);
@@ -813,10 +698,7 @@ ggml_tensor * llama_model_mach1::graph::build_layer_ffn(ggml_tensor * cur, const
                 LLM_FFN_SILU, true,
                 hparams.expert_weights_scale,
                 LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
-                nullptr, model.layers[il].ffn_gate_up_exps,
-                model.layers[il].ffn_up_exps_s,
-                model.layers[il].ffn_gate_exps_s,
-                model.layers[il].ffn_down_exps_s);
+                nullptr, model.layers[il].ffn_gate_up_exps);
     } else {
         // routed experts from packed trellis streams. Routing mirrors
         // build_moe_ffn(SOFTMAX, norm_w=true, scale=expert_weights_scale) with
@@ -906,16 +788,16 @@ ggml_tensor * llama_model_mach1::graph::build_layer_ffn(ggml_tensor * cur, const
 
         // aggregate the expert slots (same view+add pattern as build_moe_ffn)
         ggml_tensor * cur_experts[LLAMA_MAX_EXPERTS] = { nullptr };
-        for (uint32_t i = 0; i < hparams.n_expert_used; ++i) {
+        for (int64_t i = 0; i < n_expert_used; ++i) {
             cur_experts[i] = ggml_view_2d(ctx0, experts, n_embd, n_tokens, experts->nb[2], i*experts->nb[1]);
             ggml_build_forward_expand(gf, cur_experts[i]);
         }
         moe_out = cur_experts[0];
-        for (uint32_t i = 1; i < hparams.n_expert_used; ++i) {
+        for (int64_t i = 1; i < n_expert_used; ++i) {
             moe_out = ggml_add(ctx0, moe_out, cur_experts[i]);
             ggml_build_forward_expand(gf, moe_out);
         }
-        if (hparams.n_expert_used == 1) {
+        if (n_expert_used == 1) {
             moe_out = ggml_cont(ctx0, moe_out);
         }
     }

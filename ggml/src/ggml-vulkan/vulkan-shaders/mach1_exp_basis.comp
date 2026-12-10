@@ -1,10 +1,7 @@
 #version 450
 
-// Mach-1 shared low-rank basis residual for demoted experts (see
-// ggml_mach1_exp_basis): y = B (c_e ⊙ (A x)) in fp32; kept slots emit zeros.
-// One workgroup per (slot, token) pair. When has_acc is set, dst = acc + y
-// (the fused form of the ggml_add that would otherwise follow); acc_in is
-// bound to dst when absent and never read.
+// Low-rank basis term of demoted experts: y = B (c_e * (A x)), zero for kept slots. One workgroup per (slot, token).
+// With has_acc set, dst = acc + y; otherwise acc_in is not read.
 
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_control_flow_attributes : require
@@ -37,8 +34,7 @@ layout(binding = 7) writeonly buffer DstBuf { float dst[]; };
 shared float tv[256];
 
 void main() {
-    // 2D grid (x = slot, y = token) so no dispatch dimension exceeds
-    // max(n_used, n_tok) — stays under the spec-minimum 65535 limit
+    // 2D grid (x = slot, y = token) keeps each dispatch dimension under 65535
     const uint s   = gl_WorkGroupID.x;
     const uint t   = gl_WorkGroupID.y;
     const uint tid = gl_LocalInvocationID.x;
@@ -67,7 +63,7 @@ void main() {
     for (uint i = tid; i < m; i += WG) {
         float acc = 0.0f;
         for (uint j = 0; j < r; ++j) {
-            // keep the reference's two-rounding order (no mul+add contraction)
+            // two roundings like the CPU op (no fused multiply-add)
             precise float prod = float(b[i*r + j]) * tv[j];
             acc += prod;
         }

@@ -1,9 +1,7 @@
 #version 450
 
-// Mach-1 lossless nibble-LUT embedding gather (payload v3): 4-bit codes (low
-// nibble = even column) into per-(row, group-64) bf16 LUT rows. bf16 -> f32
-// widening is the exact bit manipulation u32 = u16 << 16.
-// One invocation per (token, group of 64 elements).
+// Embedding gather: 4-bit codes (low nibble = even column) index a bf16 LUT row per (row, group of 64).
+// One invocation per (token, group). bf16 -> f32 is u32 = u16 << 16.
 
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_EXT_control_flow_attributes : require

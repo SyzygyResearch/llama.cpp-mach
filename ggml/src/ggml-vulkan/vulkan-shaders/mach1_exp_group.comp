@@ -1,15 +1,8 @@
 #version 450
 
-// Mach-1 expert tier, phase 0: group (slot, token) pairs by storage expert.
-// Single workgroup. Scratch int layout (element offsets, G = n_groups):
-//   [0,G) cnt | [G,2G) off | [2G,3G) orig | [3G,4G) cursor (unused) | [4G,4G+P) pairs
-// pairs holds the flat pair rank p = t*n_used + s, sorted by group.
-//
-// Counts, prefix sums, and scatter cursors live in SHARED memory (barrier()
-// guarantees shared coherence; it does NOT make plain SSBO stores visible
-// across invocations without a coherent qualifier). Every storage-buffer
-// element therefore has exactly one writer inside this dispatch, and the
-// consumers (walk/out) read the tables through the pipeline barrier.
+// Expert matmul step 1: group the (slot, token) pairs by storage expert, in one workgroup.
+// Scratch ints (G = n_groups): [0,G) count, [G,2G) offset, [2G,3G) expert id, [3G,4G) unused, [4G,4G+P) pair p = t*n_used + s sorted by group.
+// Counts and cursors stay in shared memory: barrier() does not make plain buffer stores visible, so each buffer element has one writer.
 
 #extension GL_EXT_control_flow_attributes : require
 
