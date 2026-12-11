@@ -10,6 +10,7 @@ typedef void (*cpy_kernel_t)(const char * cx, char * cdst);
 const int CUDA_CPY_TILE_DIM_2D = 32; // 2D tile dimension for transposed blocks
 const int CUDA_CPY_BLOCK_NM = 8;     // block size of 3rd dimension if available
 const int CUDA_CPY_BLOCK_ROWS = 8;   // block dimension for marching through rows
+const size_t CUDA_CPY_SMALL_MAX_BYTES = 64*1024; // same-type copies up to this size use a kernel instead of a memcpy
 
 template <cpy_kernel_t cpy_1>
 static __global__ void cpy_scalar(const char * cx, char * cdst, const int64_t ne,
@@ -464,7 +465,18 @@ void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, gg
 
     size_t mc_width = 0, mc_height = 0, mc_spitch = 0, mc_dpitch = 0;
 
-    if (src0->type == src1->type && contiguous_srcs) {
+    // a small same-type copy runs as a kernel: unlike a memcpy node in a CUDA graph, it overlaps the kernels around it (PDL)
+    const size_t ts = ggml_type_size(src0->type);
+    const bool small_copy = src0->type == src1->type && ggml_blck_size(src0->type) == 1 && (ts == 4 || ts == 2) &&
+        ggml_nbytes(src0) > 0 && ggml_nbytes(src0) <= CUDA_CPY_SMALL_MAX_BYTES;
+
+    if (small_copy && ts == 4) {
+        ggml_cpy_scalar_cuda<int32_t, int32_t>
+            (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
+    } else if (small_copy) {
+        ggml_cpy_scalar_cuda<int16_t, int16_t>
+            (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
+    } else if (src0->type == src1->type && contiguous_srcs) {
         GGML_ASSERT(ggml_nbytes(src0) == ggml_nbytes(src1));
 #if defined(GGML_USE_MUSA) && defined(GGML_MUSA_MUDNN_COPY)
         if (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16) {

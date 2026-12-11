@@ -335,6 +335,10 @@ static size_t ggml_backend_metal_buffer_type_get_alloc_size(ggml_backend_buffer_
             {
                 res += ggml_metal_op_mach1_rt_mm_extra(tensor);
             } break;
+        case GGML_OP_TRELLIS_MM:
+            {
+                res += ggml_metal_op_trellis_mm_extra(tensor);
+            } break;
         default:
             break;
     }

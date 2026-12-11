@@ -579,7 +579,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
 #ifdef USE_CUDA_GRAPH
         int n_captured = 0;
         for (const auto & [key, graph] : ctx.cuda_graphs) {
-            n_captured += graph->instances.size();
+            n_captured += graph->instances.size() + (graph->alt ? graph->alt->instances.size() : 0);
         }
         if (n_captured > 0) {
             GGML_LOG_DEBUG(GGML_CUDA_NAME " pool[%d]: memory freed, %d captured CUDA graphs must be captured again\n", device, n_captured);
@@ -923,7 +923,7 @@ bool ggml_backend_cuda_context::any_cuda_graph_enabled() const {
 
 bool ggml_backend_cuda_context::any_cuda_graph_has_instance() const {
     for (const auto & [key, graph] : cuda_graphs) {
-        if (graph && !graph->instances.empty()) {
+        if (graph && (!graph->instances.empty() || (graph->alt && !graph->alt->instances.empty()))) {
             return true;
         }
     }
@@ -3212,9 +3212,34 @@ static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
     return cgraph->nodes[0];
 }
 
-static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
-    bool res = false;
+static void ggml_cuda_graph_node_props(ggml_cuda_graph::node_properties & prop, const ggml_tensor * node) {
+    prop = {};
+    memcpy(&prop.node, node, sizeof(ggml_tensor));
 
+    for (int j = 0; j < GGML_MAX_SRC; ++j) {
+        if (node->src[j]) {
+            prop.node_src_data_ptrs[j] = node->src[j]->data;
+            memcpy(prop.node_src_ne[j], node->src[j]->ne, sizeof(prop.node_src_ne[j]));
+            memcpy(prop.node_src_nb[j], node->src[j]->nb, sizeof(prop.node_src_nb[j]));
+        }
+    }
+}
+
+static bool ggml_cuda_graph_props_match(const std::vector<ggml_cuda_graph::node_properties> & props, const ggml_cgraph * cgraph) {
+    if ((int) props.size() != cgraph->n_nodes) {
+        return false;
+    }
+    ggml_cuda_graph::node_properties prop;
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        ggml_cuda_graph_node_props(prop, cgraph->nodes[i]);
+        if (memcmp(&props[i], &prop, sizeof(prop)) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
     const void * graph_key = ggml_cuda_graph_get_key(cgraph);
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
 
@@ -3227,33 +3252,37 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
         return false;
     }
 
+    if (ggml_cuda_graph_props_match(graph->node_props, cgraph)) {
+        graph->uid = cgraph->uid;
+        return false;
+    }
+
+    // back to the form the graph had before the last change: both stay captured
+    if (graph->alt && ggml_cuda_graph_props_match(graph->alt->node_props, cgraph)) {
+        graph->swap_alt();
+        graph->alt_swapped = true;
+        graph->uid = cgraph->uid;
+        return false;
+    }
+
+    // a captured graph that changes keeps its executables as the alternative form, the older alternative is dropped
+    if (graph->warmup_complete && !graph->instances.empty()) {
+        if (!graph->alt) {
+            graph->alt = std::make_unique<ggml_cuda_graph>();
+        }
+        graph->swap_alt();
+        graph->clear_instances();
+        graph->warmup_complete = false;
+        graph->alt_swapped     = false;
+    }
+
     graph->uid = cgraph->uid;
-
-    // Check if the graph size has changed
-    if ((int)graph->node_props.size() != cgraph->n_nodes) {
-        res = true;
-        graph->node_props.resize(cgraph->n_nodes);
-    }
-
+    graph->node_props.resize(cgraph->n_nodes);
     for (int i = 0; i < cgraph->n_nodes; i++) {
-        ggml_cuda_graph::node_properties prop = {};
-        memcpy(&prop.node, cgraph->nodes[i], sizeof(ggml_tensor));
-
-        for (int j = 0; j < GGML_MAX_SRC; ++j) {
-            if (cgraph->nodes[i]->src[j]) {
-                prop.node_src_data_ptrs[j] = cgraph->nodes[i]->src[j]->data;
-                memcpy(prop.node_src_ne[j], cgraph->nodes[i]->src[j]->ne, sizeof(prop.node_src_ne[j]));
-                memcpy(prop.node_src_nb[j], cgraph->nodes[i]->src[j]->nb, sizeof(prop.node_src_nb[j]));
-            }
-        }
-
-        if (res || memcmp(&graph->node_props[i], &prop, sizeof(prop)) != 0) {
-            graph->node_props[i] = prop;
-            res = true;
-        }
+        ggml_cuda_graph_node_props(graph->node_props[i], cgraph->nodes[i]);
     }
 
-    return res;
+    return true;
 }
 
 #ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
@@ -3329,7 +3358,7 @@ static void ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instanc
     }
 }
 
-// number of ggml nodes per CUDA graph chunk, 0 captures the whole ggml graph as one CUDA graph
+// number of ggml nodes in the first CUDA graph chunk (each later chunk is twice as long), 0 captures the whole ggml graph as one CUDA graph
 static int ggml_cuda_graph_chunk_size() {
     static const int chunk_size = [] {
         const char * env = getenv("GGML_CUDA_GRAPH_CHUNK_SIZE");
@@ -3950,7 +3979,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     !(m1_f2 != nullptr && m1_f2->pending) && m1_n_hoisted == 0) {
                     ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
                     CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
-                    chunk_end = i + chunk_size;
+                    // the GPU starts on a short first chunk, and few cuts keep the PDL overlap of the kernels at them
+                    chunk_end = (int) std::min<int64_t>(i + ((int64_t) chunk_size << std::min<size_t>(n_chunks, 16)), INT_MAX);
                 }
 #endif // USE_CUDA_GRAPH
                 if (is_concurrent_event_active) {
@@ -4189,6 +4219,11 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
                 // Warmup: need at least 2 calls with no property change on the 2nd call
                 if (!properties_changed) {
                     graph->warmup_complete = true;
+                    // a lasting change (no return to the previous form yet): update the previous form's executables instead of instantiating new ones
+                    if (graph->instances.empty() && graph->alt && !graph->alt_swapped) {
+                        graph->instances.swap(graph->alt->instances);
+                        graph->alt.reset();
+                    }
                     if (ggml_cuda_graph_debug_enabled()) {
                         GGML_LOG_DEBUG("%s: CUDA graph warmup complete\n", __func__);
                     }

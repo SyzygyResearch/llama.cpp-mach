@@ -25,6 +25,9 @@ void ggml_metal_op_free(ggml_metal_op_t ctx);
 
 int ggml_metal_op_n_nodes(ggml_metal_op_t ctx);
 
+// the commands of the op context's encoder are also appended to rec (ggml_metal_rec_replay)
+void ggml_metal_op_set_rec(ggml_metal_op_t ctx, ggml_metal_rec_t rec);
+
 int ggml_metal_op_encode(ggml_metal_op_t ctx, int idx);
 
 //
@@ -60,6 +63,7 @@ size_t ggml_metal_op_mach1_da_mm_extra   (const struct ggml_tensor * op);
 size_t ggml_metal_op_mach1_da_embed_extra(const struct ggml_tensor * op);
 size_t ggml_metal_op_mach1_d4_mm_extra   (const struct ggml_tensor * op);
 size_t ggml_metal_op_mach1_rt_mm_extra   (const struct ggml_tensor * op);
+size_t ggml_metal_op_trellis_mm_extra    (const struct ggml_tensor * op);
 
 int ggml_metal_op_concat            (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_repeat            (ggml_metal_op_t ctx, int idx);
@@ -87,6 +91,8 @@ int ggml_metal_op_mach1_d4_mm       (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_mach1_rt_mm       (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_mach1_head_mm     (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_mach1_embed_gather(ggml_metal_op_t ctx, int idx);
+int ggml_metal_op_trellis_mm        (ggml_metal_op_t ctx, int idx);
+int ggml_metal_op_trellis_get_rows  (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_solve_tri         (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_set               (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_cpy               (ggml_metal_op_t ctx, int idx);

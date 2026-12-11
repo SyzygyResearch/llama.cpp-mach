@@ -91,6 +91,25 @@ void ggml_metal_encoder_memory_barrier(ggml_metal_encoder_t encoder);
 
 void ggml_metal_encoder_end_encoding(ggml_metal_encoder_t encoder);
 
+// a recording of the commands of compute encoders, replayed into new command buffers while the graph is unchanged
+typedef struct ggml_metal_rec * ggml_metal_rec_t;
+
+ggml_metal_rec_t ggml_metal_rec_init (void);
+void             ggml_metal_rec_free (ggml_metal_rec_t rec);
+void             ggml_metal_rec_reset(ggml_metal_rec_t rec);
+
+// the commands of the encoder from now on are also appended to rec, up to and with its end
+void ggml_metal_encoder_set_rec(ggml_metal_encoder_t encoder, ggml_metal_rec_t rec);
+
+// the number of recorded encoders
+int ggml_metal_rec_n_encoders(ggml_metal_rec_t rec);
+
+// encodes the recorded encoders [i0, i1) in cmd_buf as one encoder, a barrier where one recorded encoder ended
+void ggml_metal_rec_replay(ggml_metal_rec_t rec, ggml_metal_cmd_buf_t cmd_buf, int i0, int i1);
+
+// changes when a buffer is freed: recordings that bind buffers are valid only while it is the same
+uint64_t ggml_metal_buffer_generation(void);
+
 //
 // MTLLibrary wrapper
 //
@@ -185,6 +204,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_opt_step_
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_memset            (ggml_metal_library_t lib, const struct ggml_tensor * op);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_count_equal       (ggml_metal_library_t lib, const struct ggml_tensor * op);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mach1             (ggml_metal_library_t lib, const char * base, int lat); // lat < 0: kernel without function constants
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_trellis           (ggml_metal_library_t lib, const char * base, int ns, int epi, int paths); // ns < 0: kernel without function constants
 
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_pad(
         ggml_metal_library_t lib,

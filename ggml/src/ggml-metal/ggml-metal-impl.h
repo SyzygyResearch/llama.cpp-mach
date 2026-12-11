@@ -137,6 +137,7 @@
 #define FC_TOP_K_MASK                  2400
 #define FC_GROUP_NORM                  2500
 #define FC_MACH1                       2600
+#define FC_TRELLIS                     2700
 
 // op-specific constants
 #define OP_FLASH_ATTN_EXT_NQPSG 8
@@ -1641,6 +1642,143 @@ typedef struct {
     int32_t nt;
     int32_t n_vocab;
 } ggml_metal_kargs_mach1_embed_gather;
+
+// slots of one trellis matmul unit at most
+#define GGML_METAL_TRELLIS_NS 8
+
+typedef struct {
+    int32_t  m;
+    int32_t  n;
+    int32_t  n_part;
+    int32_t  n_used;
+    int32_t  n_x;
+    int32_t  n_slot;
+    int32_t  n_exp;
+    int32_t  rot_in;
+    int32_t  rot_out;
+    int32_t  blk_in;
+    int32_t  blk_out;
+    float    s_in;
+    float    s_out;
+    int32_t  ns;
+    int32_t  rs;
+    int32_t  ks;
+    int32_t  n_rbs;
+    int32_t  has_ids;
+    int32_t  has_io;
+    int32_t  mapped;
+    int32_t  gate_in;
+    uint64_t nb_x1;
+    uint64_t nb_x2;
+    uint64_t nb_ids0;
+    uint64_t nb_ids1;
+    uint64_t nb_d1;
+    uint64_t nb_d2;
+    uint64_t o_xr;
+    uint64_t o_z;
+    uint64_t o_map;
+} ggml_metal_kargs_trellis_mm;
+
+typedef struct {
+    int32_t  n;
+    int32_t  chunk;
+    float    s_chunk;
+    uint64_t nb_ids0;
+    uint64_t nb_d1;
+} ggml_metal_kargs_trellis_get_rows;
+
+// the ops a one-token trellis matmul does after its output rotation (FC_trellis_epi bits, ggml_metal_trellis_epi)
+#define GGML_METAL_TRELLIS_EPI_CONV 1   // short conv of width K with its state store, o = cscale*(o + conv) + cbias
+#define GGML_METAL_TRELLIS_EPI_DYN  2   // conv taps per head
+#define GGML_METAL_TRELLIS_EPI_RES  4   // o = res + o after the conv
+#define GGML_METAL_TRELLIS_EPI_GATE 8   // o = gate*sigmoid(o)
+#define GGML_METAL_TRELLIS_EPI_L2   16  // rows of rlen: [w*] o, l2 clip at eps, rscale*o + rbias [*f]
+#define GGML_METAL_TRELLIS_EPI_RMS  32  // rows of rlen: rms norm
+#define GGML_METAL_TRELLIS_EPI_RW   64
+#define GGML_METAL_TRELLIS_EPI_F    128
+#define GGML_METAL_TRELLIS_EPI_SITU 256 // MoE gate_up: situ of the two parts, one threadgroup per block and slot
+#define GGML_METAL_TRELLIS_EPI_COMB 512 // MoE down: the sum of the slots weighted by ew, one threadgroup per block
+
+// the widest short conv of an epilogue
+#define GGML_METAL_TRELLIS_EPI_MAX_K 4
+
+// decode paths of the one-token trellis matmul, a pipeline each (FC_trellis_paths bits)
+#define GGML_METAL_TRELLIS_PATH_HASH  1 // kind 0 at 1-4 bits
+#define GGML_METAL_TRELLIS_PATH_VHASH 2 // the 4-wide kind at 2-10 bits
+#define GGML_METAL_TRELLIS_PATH_ANY   4 // the other kinds and widths
+
+typedef struct {
+    int32_t  K;
+    int32_t  dyn_hs;
+    int32_t  rlen;
+    int32_t  rw_n;
+    int64_t  past_s1;
+    int64_t  state_s1;
+    float    cscale;
+    float    cbias;
+    float    eps;
+    float    rscale;
+    float    rbias;
+    int32_t  ew_s1;
+    float    ss[4];
+    float    sb[4];
+} ggml_metal_kargs_trellis_epi;
+
+typedef struct {
+    int32_t  n;
+    int32_t  r;
+    int64_t  cs;
+    int64_t  ms;
+    float    eps;
+} ggml_metal_kargs_loop_ctrl;
+
+// the most rows and queries of a fused depth mix
+#define GGML_METAL_DEPTH_MIX_MAX_B 9
+#define GGML_METAL_DEPTH_MIX_MAX_Q 4
+#define GGML_METAL_DEPTH_MIX_NTH   256
+
+typedef struct {
+    int32_t  n;
+    int32_t  B;
+    int32_t  Q;
+    int32_t  norm;
+    int32_t  tail;
+    int32_t  n_tg;
+    float    eps;
+    float    scale;
+    float    eps_tail;
+} ggml_metal_kargs_depth_mix;
+
+#define GGML_METAL_REL_ATTN_MAX_R 4
+#define GGML_METAL_REL_ATTN_C     512
+
+typedef struct {
+    int32_t  D;
+    int32_t  n_kv;
+    int32_t  R;
+    int32_t  C;
+    int32_t  n_c;
+    int32_t  fill_n;
+    int32_t  sinks_fill;
+    float    fill;
+    float    scale;
+    int32_t  rb;
+    int32_t  n_rel;
+    int32_t  n_pw;
+    int32_t  sr;
+    int32_t  v_rows;
+    uint64_t nb_w1;
+    uint64_t sv_nb1;
+    int64_t  sv_off;
+    uint64_t nb_q2;
+    uint64_t nb_k1;
+    uint64_t nb_k2;
+    uint64_t nb_v0;
+    uint64_t nb_v1;
+    uint64_t nb_v2;
+    uint64_t nb_t0;
+    uint64_t nb_t1;
+} ggml_metal_kargs_rel_attn;
 
 typedef struct {
     int64_t  np;

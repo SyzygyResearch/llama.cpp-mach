@@ -1400,6 +1400,11 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         params.sampling.penalty_last_n = -1;
     }
 
+    // text generation on a CUDA GPU samples there: no logits copy and no CPU pass over the vocabulary per token
+    if (ex == LLAMA_EXAMPLE_COMPLETION || ex == LLAMA_EXAMPLE_CLI || ex == LLAMA_EXAMPLE_SERVER) {
+        params.sampling.backend_sampling_auto = true;
+    }
+
     params.use_color = tty_can_use_colors();
 
     common_params_context ctx_arg(params);
@@ -2300,9 +2305,12 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_sampling());
     add_opt(common_arg(
         {"-bs", "--backend-sampling"},
-        "enable backend sampling (experimental) (default: disabled)",
-        [](common_params & params) {
-            params.sampling.backend_sampling = true;
+        {"-no-bs", "--no-backend-sampling"},
+        string_format("run the samplers on the model's backend, samplers it does not support run on the CPU (default: %s)",
+                      params.sampling.backend_sampling_auto ? "enabled on a CUDA GPU" : params.sampling.backend_sampling ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.sampling.backend_sampling      = value;
+            params.sampling.backend_sampling_auto = false;
         }
     ).set_sampling().set_env("LLAMA_ARG_BACKEND_SAMPLING"));
     add_opt(common_arg(

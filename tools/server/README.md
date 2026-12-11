@@ -154,7 +154,7 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--grammar-file FNAME` | file to read grammar from |
 | `-j, --json-schema SCHEMA` | JSON schema to constrain generations (https://json-schema.org/), e.g. `{"type": "object"}` for any JSON object |
 | `-jf, --json-schema-file FILE` | File containing a JSON schema to constrain generations (https://json-schema.org/), e.g. `{"type": "object"}` for any JSON object |
-| `-bs, --backend-sampling` | enable backend sampling (experimental) (default: disabled)<br/>(env: LLAMA_ARG_BACKEND_SAMPLING) |
+| `-bs, --backend-sampling, -no-bs, --no-backend-sampling` | run the samplers on the model's backend, samplers it does not support run on the CPU (default: enabled on a CUDA GPU)<br/>(env: LLAMA_ARG_BACKEND_SAMPLING) |
 
 
 ### Server-specific params

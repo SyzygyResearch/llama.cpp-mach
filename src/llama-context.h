@@ -253,7 +253,7 @@ private:
     void output_reorder();
 
     // copy t_embd_span rows to embd_span, see llama_ubatch_get_spans()
-    void output_embd_spans(const llama_ubatch & ubatch, ggml_tensor * t_embd_span);
+    void output_embd_spans(const llama_ubatch & ubatch, ggml_tensor * t_embd_span, ggml_backend_sched_t sched_res);
 
     // map the output row index `i` to batch index
     int64_t output_resolve_row(int32_t i) const;
@@ -281,7 +281,7 @@ public:
     llm_graph_result * get_gf_res_reserve() const;
 
     // returns the result of ggml_backend_sched_graph_compute_async execution
-    ggml_status graph_compute(ggml_cgraph * gf, bool batched);
+    ggml_status graph_compute(ggml_cgraph * gf, bool batched, ggml_backend_sched_t sched_gf = nullptr);
 
     // reserve a graph with a dummy ubatch of the specified size
     ggml_cgraph * graph_reserve(
@@ -292,13 +292,16 @@ public:
 private:
     llm_graph_result * get_gf_res_prev();
 
+    // the scheduler that allocates the graph of res
+    ggml_backend_sched_t sched_of(const llm_graph_result * res) const;
+
     llm_graph_params graph_params(
                         llm_graph_result * res,
                       const llama_ubatch & ubatch,
             const llama_memory_context_i * mctx,
                           llm_graph_type   gtype) const;
 
-    llm_graph_cb graph_get_cb() const;
+    llm_graph_cb graph_get_cb(ggml_backend_sched_t sched_cb) const;
 
     // parameters defining the backend scheduler instance
     struct sched_params {
@@ -410,9 +413,20 @@ private:
 
     ggml_backend_sched_ptr sched;
 
+    // a draft context alternates batches without and with outputs, so the graph without outputs keeps its own scheduler
+    ggml_backend_sched_ptr sched_aux;
+
     sched_params sched_params_cur;
 
     bool sched_need_reserve = true;
+
+    // only the backend samplers changed since the last reserve: samplers with the same graphs need none
+    bool sched_need_reserve_smpl = false;
+
+    // backend sampler graph nodes per sequence at the last reserve
+    std::vector<std::pair<llama_seq_id, uint32_t>> sched_smpl_nodes;
+
+    std::vector<std::pair<llama_seq_id, uint32_t>> sampler_nodes() const;
 
     // whether the reserve graph has a logits tensor, set in sched_reserve()
     // true until then, because the first output_reserve() runs before any graph is reserved
@@ -462,6 +476,7 @@ private:
     llm_graph_result_ptr gf_res_reserve;
 
     llm_graph_result * gf_res_prev_active = nullptr;
+    llm_graph_result * gf_res_aux_active  = nullptr;
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;

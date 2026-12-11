@@ -77,6 +77,7 @@ set(METALLIB_KERNEL_SOURCES
     kernels/pool.metal
     kernels/misc.metal
     kernels/mach1.metal
+    kernels/trellis.metal
 )
 
 if (GGML_METAL_EMBED_LIBRARY)

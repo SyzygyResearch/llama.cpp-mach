@@ -1192,49 +1192,17 @@ static __device__ __forceinline__ void trellis_row(
     }
 }
 
-// row i of tile (a, b) with BITS known at compile time: the row's bits come in three 32-bit loads and each state is one or two constant shifts; the hash table is replicated per lane (tabr[idx*32 + lane])
+// the 16 weights of row i of a tile from the row's three 32-bit code words w (the stream is 16-bit words, most significant bit first, and wraps around the tile), without the tile scale
 template <int KIND, int BITS>
-static __device__ __forceinline__ void trellis_row_fast(
-        const trellis_mat & M, const half * tabr, int m, int n, int Nb, int a, int b, int i,
-        float * wv, float & f, const uint32_t * cw, const int b_beg) {
-    constexpr int V    = KIND == GGML_TRELLIS_KIND_HASH ? 1 : 4;
-    constexpr int S    = 16/V;                // states in a tile row
-    constexpr int TW32 = (256/V)*BITS/32;     // 32-bit words in a tile
-    static_assert(((256/V)*BITS) % 32 == 0, "a tile holds whole 32-bit words");
+static __device__ __forceinline__ void trellis_row_decode(const trellis_mat & M, const half * tabr, const int i, const uint32_t * w, float * wv) {
+    constexpr int V = KIND == GGML_TRELLIS_KIND_HASH ? 1 : 4;
+    constexpr int S = 16/V;  // states in a tile row
     // a row starts at bit S*BITS*i, so its offset in a 32-bit word is a multiple of g = gcd(S*BITS, 32)
     constexpr int G     = (S*BITS) % 32 == 0 ? 32 : (S*BITS) % 16 == 0 ? 16 : (S*BITS) % 8 == 0 ? 8 : (S*BITS) % 4 == 0 ? 4 : (S*BITS) % 2 == 0 ? 2 : 1;
     constexpr int MAXSH = 32 - G;
     static_assert((S - 1)*BITS + 16 + MAXSH <= 96, "three words cover a row");
-
-    const int Mb = m/16;
-    const int s  = a + b;
-    const int wi = M.colg ? b : s <= Nb - 1 ? Mb + Nb - 1 - s : Mb + Nb - 2 - s;
-    f = __half2float(M.gamma[wi]);
-    if (M.rbs) {
-        f *= M.rbs[(int64_t) (a*16 + i)*M.rbs_g + (b*16)/(n/M.rbs_g)];
-    }
-
-    const uint32_t p0 = (uint32_t) (S*BITS)*i;
-    const uint32_t sh = p0 & 31;
-    uint32_t q = p0 >> 5;
-    uint32_t v[3];
-    if (cw) {
-        // the block's words of this strip, staged in shared memory
-        const uint32_t * tile = cw + (b - b_beg)*TW32;
-#pragma unroll
-        for (int k = 0; k < 3; ++k) {
-            v[k] = __byte_perm(tile[q], 0, 0x1032);
-            q = q + 1 == TW32 ? 0 : q + 1;
-        }
-    } else {
-        const uint32_t * tile = (const uint32_t *) (M.codes + (int64_t) (a*Nb + b)*TW32*2);
-#pragma unroll
-        for (int k = 0; k < 3; ++k) {
-            // the stream is 16-bit words, most significant bit first, and wraps around the tile
-            v[k] = __byte_perm(__ldg(tile + q), 0, 0x1032);
-            q = q + 1 == TW32 ? 0 : q + 1;
-        }
-    }
+    const uint32_t sh = ((uint32_t) (S*BITS)*i) & 31;
+    const uint32_t v[3] = { __byte_perm(w[0], 0, 0x1032), __byte_perm(w[1], 0, 0x1032), __byte_perm(w[2], 0, 0x1032) };
     const uint32_t u[3] = { __funnelshift_l(v[1], v[0], sh), __funnelshift_l(v[2], v[1], sh), v[2] << sh };
 
 #pragma unroll
@@ -1255,6 +1223,45 @@ static __device__ __forceinline__ void trellis_row_fast(
             }
         }
     }
+}
+
+// row i of tile (a, b) with BITS known at compile time: the row's bits come in three 32-bit loads and each state is one or two constant shifts; the hash table is replicated per lane (tabr[idx*32 + lane])
+template <int KIND, int BITS>
+static __device__ __forceinline__ void trellis_row_fast(
+        const trellis_mat & M, const half * tabr, int m, int n, int Nb, int a, int b, int i,
+        float * wv, float & f, const uint32_t * cw, const int b_beg) {
+    constexpr int V    = KIND == GGML_TRELLIS_KIND_HASH ? 1 : 4;
+    constexpr int S    = 16/V;                // states in a tile row
+    constexpr int TW32 = (256/V)*BITS/32;     // 32-bit words in a tile
+    static_assert(((256/V)*BITS) % 32 == 0, "a tile holds whole 32-bit words");
+
+    const int Mb = m/16;
+    const int s  = a + b;
+    const int wi = M.colg ? b : s <= Nb - 1 ? Mb + Nb - 1 - s : Mb + Nb - 2 - s;
+    f = __half2float(M.gamma[wi]);
+    if (M.rbs) {
+        f *= M.rbs[(int64_t) (a*16 + i)*M.rbs_g + (b*16)/(n/M.rbs_g)];
+    }
+
+    uint32_t q = ((uint32_t) (S*BITS)*i) >> 5;
+    uint32_t v[3];
+    if (cw) {
+        // the block's words of this strip, staged in shared memory
+        const uint32_t * tile = cw + (b - b_beg)*TW32;
+#pragma unroll
+        for (int k = 0; k < 3; ++k) {
+            v[k] = tile[q];
+            q = q + 1 == TW32 ? 0 : q + 1;
+        }
+    } else {
+        const uint32_t * tile = (const uint32_t *) (M.codes + (int64_t) (a*Nb + b)*TW32*2);
+#pragma unroll
+        for (int k = 0; k < 3; ++k) {
+            v[k] = __ldg(tile + q);
+            q = q + 1 == TW32 ? 0 : q + 1;
+        }
+    }
+    trellis_row_decode<KIND, BITS>(M, tabr, i, v, wv);
 }
 
 // one 16-row strip of one matrix for the slots sl[0 .. cnt): thread (tl, i) decodes row i of tiles b_beg + tl, b_beg + tl + TRELLIS_MM_TILES, ..., then the tile lanes are reduced
@@ -2393,95 +2400,256 @@ static __global__ void __launch_bounds__(TRELLIS_LEAN_THREADS, 3) trellis_mm_lea
 #endif // AMPERE_MMA_AVAILABLE
 }
 
-// Tensor-core path for many slots per matrix (prefill): a block decodes a 64-row band 64 columns at a time into shared memory as F16 and multiplies it with up to 64 slots of xr per pass (F32 accumulation).
-// grid (ceil(Mb/4), n_part, n_z), 4 warps, warp w owns rows w*16 .. w*16 + 15.
-#define TRELLIS_MMT_ROWS  64
-#define TRELLIS_MMT_COLS  64
-#define TRELLIS_MMT_SLOTS 64
-#define TRELLIS_MMT_LD    (TRELLIS_MMT_COLS + 8)
+// Tensor-core path for many slots per matrix (prefill): a block decodes a 64-row band 64 columns (a step) at a time into shared memory as F16 and multiplies it with up to 64 slots of x per pass (F32 accumulation in column order); x (F16, cp.async) and code words load TRELLIS_MMT_LEAD steps ahead.
+// grid (ceil(Mb/4), n_part, n_z), 8 warps: thread t decodes row t%16 of tile (t/16)%4 of strip t/64, warp w multiplies strip w%4 with slot tiles 2*(w/4) and 2*(w/4) + 1. A dense weight that several passes use is decoded once into F16 (trellis_mmt_wdec_kernel) and staged like x.
+#define TRELLIS_MMT_ROWS    64
+#define TRELLIS_MMT_COLS    64
+#define TRELLIS_MMT_SLOTS   64
+#define TRELLIS_MMT_LD      (TRELLIS_MMT_COLS + 8)
+#define TRELLIS_MMT_THREADS 256
+#define TRELLIS_MMT_LEAD    1   // steps that the loads run ahead
+#define TRELLIS_MMT_WS      2   // stages of decoded weights
+#define TRELLIS_MMT_XS      (TRELLIS_MMT_LEAD + 2)  // stages of loaded operands: a stage is refilled once every warp passed the barrier after its multiply
+#define TRELLIS_MMT_PRE_MAX (64*1024*1024)  // bytes of F16 weights up to which a dense weight is decoded once per call
+#define TRELLIS_MMT_STAGE   (TRELLIS_MMT_ROWS*TRELLIS_MMT_LD)  // halves of one stage
 #define TRELLIS_MMT_MIN_DENSE 16  // slots of a dense weight from which the tensor-core path is used
 #define TRELLIS_MMT_MIN_AVG   8   // average slots per used expert from which the tensor-core path is used
 
-template <int KIND>
+static_assert(TRELLIS_MMT_SLOTS == TRELLIS_MMT_ROWS, "weight and x stages share one layout");
+static_assert(TRELLIS_MMT_ROWS*(TRELLIS_MMT_SLOTS + 4)*sizeof(float) <= (TRELLIS_MMT_WS + TRELLIS_MMT_XS)*TRELLIS_MMT_STAGE*sizeof(half), "the output tile fits in the stages");
+
+// dynamic shared memory of the tensor-core path: the stages, then the hash table once per lane (decoding blocks only)
+static constexpr size_t trellis_mmt_smem(const bool pre) {
+    return pre ? 2*TRELLIS_MMT_XS*TRELLIS_MMT_STAGE*sizeof(half) : (TRELLIS_MMT_WS + TRELLIS_MMT_XS)*TRELLIS_MMT_STAGE*sizeof(half) + 256*WARP_SIZE*sizeof(half);
+}
+
+// 16 bytes from global to shared memory without waiting (cp.async where available)
+static __device__ __forceinline__ void trellis_copy16(void * dst, const void * src) {
+#ifdef CP_ASYNC_AVAILABLE
+    cp_async_cg_16<0>(ggml_cuda_cvta_generic_to_shared(dst), src);
+#else
+    *(uint4 *) dst = *(const uint4 *) src;
+#endif // CP_ASYNC_AVAILABLE
+}
+
+static __device__ __forceinline__ void trellis_copy_commit() {
+#ifdef CP_ASYNC_AVAILABLE
+    cp_async_commit_group();
+#endif // CP_ASYNC_AVAILABLE
+}
+
+// wait for this thread's copies except the latest N groups
+template <int N>
+static __device__ __forceinline__ void trellis_copy_wait() {
+#ifdef CP_ASYNC_AVAILABLE
+    cp_async_wait_group<N>();
+#endif // CP_ASYNC_AVAILABLE
+}
+
+// the F16 copy of xr that the tensor-core path stages
+static __global__ void trellis_mmt_xh_kernel(const float4 * __restrict__ x, half2 * __restrict__ y, const int64_t n4) {
+    for (int64_t k = (int64_t) blockIdx.x*blockDim.x + threadIdx.x; k < n4; k += (int64_t) gridDim.x*blockDim.x) {
+        const float4 v = x[k];
+        y[2*k + 0] = __floats2half2_rn(v.x, v.y);
+        y[2*k + 1] = __floats2half2_rn(v.z, v.w);
+    }
+}
+
+// a thread's decode unit of one step: row i of one tile, its code words (or nothing for the general decoder) and the tile scale
+template <int KIND, int BITS>
+struct trellis_mmt_unit {
+    uint32_t v[BITS > 0 && KIND != GGML_TRELLIS_KIND_NVFP4 ? 3 : 1];
+    float    f;
+};
+
+template <int KIND, int BITS>
+static __device__ __forceinline__ void trellis_mmt_load(
+        const trellis_mat & M, const int m, const int n, const int Nb, const int a, const int b, const int i, const uint32_t * q,
+        trellis_mmt_unit<KIND, BITS> & u) {
+    constexpr bool FAST = BITS > 0 && KIND != GGML_TRELLIS_KIND_NVFP4;
+    if constexpr (FAST) {
+        constexpr int TW32 = (256/(KIND == GGML_TRELLIS_KIND_HASH ? 1 : 4))*BITS/32;
+        const int Mb = m/16;
+        const int s  = a + b;
+        const int wi = M.colg ? b : s <= Nb - 1 ? Mb + Nb - 1 - s : Mb + Nb - 2 - s;
+        u.f = __half2float(M.gamma[wi]);
+        if (M.rbs) {
+            u.f *= M.rbs[(int64_t) (a*16 + i)*M.rbs_g + (b*16)/(n/M.rbs_g)];
+        }
+        const uint32_t * tile = (const uint32_t *) (M.codes + (int64_t) (a*Nb + b)*TW32*2);
+#pragma unroll
+        for (int k = 0; k < 3; ++k) {
+            u.v[k] = __ldg(tile + q[k]);
+        }
+    } else {
+        GGML_UNUSED_VARS(M, m, n, Nb, a, b, i, q, u);
+    }
+}
+
+template <int KIND, int BITS, bool PRE>
 static __device__ __forceinline__ void trellis_mmt_band(
-        const trellis_mat & M, const float * tab, const float * __restrict__ xr, float * __restrict__ z,
-        const int * sl, const int t_beg, const int cnt, const int m, const int n, const int n_part, const int ab, const int p,
-        half * Ws, half * Xs, float * Cs) {
-    const int Mb   = m/16;
-    const int Nb   = n/16;
-    const int warp = threadIdx.x / WARP_SIZE;
-    const int ns   = min(4, Mb - ab*4);  // strips of the band inside the matrix
+        const trellis_mat & M, const float * tab, const half * tabr, const half * __restrict__ wd, const half * __restrict__ xh,
+        float * __restrict__ z, const int * sl, const int t_beg, const int cnt, const int m, const int n, const int n_part,
+        const int ab, const int p, half * Ws, half * Xs, float * Cs) {
+    constexpr bool FAST = BITS > 0 && KIND != GGML_TRELLIS_KIND_NVFP4;
+    constexpr int  WN   = PRE ? TRELLIS_MMT_XS : TRELLIS_MMT_WS;  // weight stages
+    constexpr int  V    = KIND == GGML_TRELLIS_KIND_HASH ? 1 : 4;
+    constexpr int  TW32 = FAST ? (256/V)*BITS/32 : 1;
+    constexpr int  NK   = TRELLIS_MMT_COLS/16;
+    constexpr int  XC   = TRELLIS_MMT_COLS/8;  // 16-byte chunks of x per slot and step
+    constexpr int  XN   = TRELLIS_MMT_SLOTS*XC/TRELLIS_MMT_THREADS;
+    static_assert(TRELLIS_MMT_THREADS == 4*NK*16, "one decode unit per thread and step");
+
+    const int Mb    = m/16;
+    const int Nb    = n/16;
+    const int steps = (Nb + NK - 1)/NK;
+    const int warp  = threadIdx.x / WARP_SIZE;
+    const int ns    = min(4, Mb - ab*4);  // strips of the band inside the matrix
+
+    const int i  = threadIdx.x % 16;
+    const int kk = (threadIdx.x / 16) % NK;
+    const int s  = threadIdx.x / (16*NK);
+    const int a  = ab*4 + s;
+
+    // the row's three 32-bit words in its tile (the stream wraps around the tile)
+    uint32_t q[3] = { 0, 0, 0 };
+    if constexpr (FAST) {
+        q[0] = ((uint32_t) (16/V*BITS)*i) >> 5;
+        q[1] = q[0] + 1 == TW32 ? 0 : q[0] + 1;
+        q[2] = q[1] + 1 == TW32 ? 0 : q[1] + 1;
+    }
+
+    const int ws = warp % 4;        // strip of the warp's multiply
+    const int wt = 2*(warp / 4);    // first slot tile of the warp's multiply
 
     for (int t0 = t_beg; t0 < cnt; t0 += TRELLIS_MMT_SLOTS) {
         const int nt = min(TRELLIS_MMT_SLOTS, cnt - t0);
 
-        nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> acc[TRELLIS_MMT_SLOTS/16];
+        // this thread's x chunks: slot rows threadIdx.x/XC + k*(THREADS/XC), chunk threadIdx.x % XC
+        const half * xp[XN];
 #pragma unroll
-        for (int k = 0; k < TRELLIS_MMT_SLOTS/16; ++k) {
-            nvcuda::wmma::fill_fragment(acc[k], 0.0f);
+        for (int k = 0; k < XN; ++k) {
+            const int tk = threadIdx.x / XC + k*(TRELLIS_MMT_THREADS/XC);
+            xp[k] = tk < nt ? xh + ((int64_t) (sl ? sl[t0 + tk] : t0 + tk)*n_part + p)*n + (threadIdx.x % XC)*8 : nullptr;
+        }
+        auto stage_x = [&](const int st) {
+            half * dst = Xs + (st % TRELLIS_MMT_XS)*TRELLIS_MMT_STAGE;
+            const int c = st*TRELLIS_MMT_COLS + (threadIdx.x % XC)*8;
+#pragma unroll
+            for (int k = 0; k < XN; ++k) {
+                half * d = dst + (threadIdx.x / XC + k*(TRELLIS_MMT_THREADS/XC))*TRELLIS_MMT_LD + (threadIdx.x % XC)*8;
+                if (xp[k] && c < n) {
+                    trellis_copy16(d, xp[k] + st*TRELLIS_MMT_COLS);
+                } else {
+                    *(uint4 *) d = make_uint4(0, 0, 0, 0);
+                }
+            }
+        };
+
+        const bool in_band = s < ns;
+        // the loads of step st, one copy group: the decoded weights of this thread's unit (or its code words into v) and x
+        auto load = [&](const int st, trellis_mmt_unit<KIND, BITS> & v) {
+            const int b = st*NK + kk;
+            if constexpr (PRE) {
+                half * dw = Ws + (st % WN)*TRELLIS_MMT_STAGE + (s*16 + i)*TRELLIS_MMT_LD + kk*16;
+                if (in_band && b < Nb) {
+                    const half * src = wd + (int64_t) (a*16 + i)*n + b*16;
+                    trellis_copy16(dw + 0, src + 0);
+                    trellis_copy16(dw + 8, src + 8);
+                } else {
+                    *(uint4 *) (dw + 0) = make_uint4(0, 0, 0, 0);
+                    *(uint4 *) (dw + 8) = make_uint4(0, 0, 0, 0);
+                }
+            } else if (in_band && b < Nb) {
+                trellis_mmt_load<KIND, BITS>(M, m, n, Nb, a, b, i, q, v);
+            }
+            stage_x(st);
+            trellis_copy_commit();
+        };
+
+        nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> acc[2];
+        nvcuda::wmma::fill_fragment(acc[0], 0.0f);
+        nvcuda::wmma::fill_fragment(acc[1], 0.0f);
+
+        trellis_mmt_unit<KIND, BITS> u[TRELLIS_MMT_LEAD];
+#pragma unroll
+        for (int l = 0; l < TRELLIS_MMT_LEAD; ++l) {
+            if (l < steps) {
+                load(l, u[l]);
+            } else {
+                trellis_copy_commit();
+            }
         }
 
-        for (int b0 = 0; b0 < Nb; b0 += TRELLIS_MMT_COLS/16) {
-            // decode: 4 strips x 4 tiles x 16 rows, one row of a tile per unit
-            for (int u = threadIdx.x; u < 4*(TRELLIS_MMT_COLS/16)*16; u += blockDim.x) {
-                const int s  = u / ((TRELLIS_MMT_COLS/16)*16);
-                const int kk = (u / 16) % (TRELLIS_MMT_COLS/16);
-                const int i  = u % 16;
-                half * dw = Ws + (s*16 + i)*TRELLIS_MMT_LD + kk*16;
-                if (s < ns && b0 + kk < Nb) {
+        for (int st = 0; st < steps; ++st) {
+            // decode this step's unit into its weight stage
+            if constexpr (!PRE) {
+                const int b  = st*NK + kk;
+                half *    dw = Ws + (st % WN)*TRELLIS_MMT_STAGE + (s*16 + i)*TRELLIS_MMT_LD + kk*16;
+                if (in_band && b < Nb) {
                     float wv[16];
                     float f;
-                    trellis_row<KIND>(M, tab, m, n, Nb, ab*4 + s, b0 + kk, i, wv, f);
+                    if constexpr (FAST) {
+                        trellis_row_decode<KIND, BITS>(M, tabr, i, u[0].v, wv);
+                        f = u[0].f;
+                    } else {
+                        trellis_row<KIND>(M, tab, m, n, Nb, a, b, i, wv, f);
+                    }
 #pragma unroll
-                    for (int j = 0; j < 16; j += 2) {
-                        *(half2 *) (dw + j) = __floats2half2_rn(wv[j]*f, wv[j + 1]*f);
+                    for (int j = 0; j < 16; j += 8) {
+                        half2 h[4];
+#pragma unroll
+                        for (int l = 0; l < 4; ++l) {
+                            h[l] = __floats2half2_rn(wv[j + 2*l]*f, wv[j + 2*l + 1]*f);
+                        }
+                        *(uint4 *) (dw + j) = *(const uint4 *) h;
                     }
                 } else {
+                    *(uint4 *) (dw + 0) = make_uint4(0, 0, 0, 0);
+                    *(uint4 *) (dw + 8) = make_uint4(0, 0, 0, 0);
+                }
+            }
+            // the loads TRELLIS_MMT_LEAD steps ahead, in flight during this step's multiply
 #pragma unroll
-                    for (int j = 0; j < 16; j += 2) {
-                        *(half2 *) (dw + j) = __floats2half2_rn(0.0f, 0.0f);
+            for (int l = 0; l + 1 < TRELLIS_MMT_LEAD; ++l) {
+                u[l] = u[l + 1];
+            }
+            if (st + TRELLIS_MMT_LEAD < steps) {
+                load(st + TRELLIS_MMT_LEAD, u[TRELLIS_MMT_LEAD - 1]);
+            } else {
+                trellis_copy_commit();
+            }
+            trellis_copy_wait<TRELLIS_MMT_LEAD>();
+            __syncthreads();
+
+            const half * W = Ws + (st % WN)*TRELLIS_MMT_STAGE + ws*16*TRELLIS_MMT_LD;
+            const half * X = Xs + (st % TRELLIS_MMT_XS)*TRELLIS_MMT_STAGE;
+#pragma unroll
+            for (int k = 0; k < NK; ++k) {
+                nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, half, nvcuda::wmma::row_major> fa;
+                nvcuda::wmma::load_matrix_sync(fa, W + k*16, TRELLIS_MMT_LD);
+#pragma unroll
+                for (int l = 0; l < 2; ++l) {
+                    if ((wt + l)*16 < nt) {
+                        nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, half, nvcuda::wmma::col_major> fb;
+                        nvcuda::wmma::load_matrix_sync(fb, X + (wt + l)*16*TRELLIS_MMT_LD + k*16, TRELLIS_MMT_LD);
+                        nvcuda::wmma::mma_sync(acc[l], fa, fb, acc[l]);
                     }
                 }
             }
-            // the slots' inputs for these columns
-            for (int u = threadIdx.x; u < TRELLIS_MMT_SLOTS*(TRELLIS_MMT_COLS/4); u += blockDim.x) {
-                const int tk = u / (TRELLIS_MMT_COLS/4);
-                const int c4 = u % (TRELLIS_MMT_COLS/4);
-                const int c  = b0*16 + c4*4;
-                float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-                if (tk < nt && c < n) {
-                    const int slot = sl ? sl[t0 + tk] : t0 + tk;
-                    v = __ldg((const float4 *) (xr + ((int64_t) slot*n_part + p)*n + c));
-                }
-                half * dx = Xs + tk*TRELLIS_MMT_LD + c4*4;
-                *(half2 *) (dx + 0) = __floats2half2_rn(v.x, v.y);
-                *(half2 *) (dx + 2) = __floats2half2_rn(v.z, v.w);
-            }
-            __syncthreads();
-#pragma unroll
-            for (int kk = 0; kk < TRELLIS_MMT_COLS/16; ++kk) {
-                nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, half, nvcuda::wmma::row_major> fa;
-                nvcuda::wmma::load_matrix_sync(fa, Ws + warp*16*TRELLIS_MMT_LD + kk*16, TRELLIS_MMT_LD);
-#pragma unroll
-                for (int k = 0; k < TRELLIS_MMT_SLOTS/16; ++k) {
-                    nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, half, nvcuda::wmma::col_major> fb;
-                    nvcuda::wmma::load_matrix_sync(fb, Xs + k*16*TRELLIS_MMT_LD + kk*16, TRELLIS_MMT_LD);
-                    nvcuda::wmma::mma_sync(acc[k], fa, fb, acc[k]);
-                }
-            }
-            __syncthreads();
         }
+        __syncthreads();
 
-        // rows x slots through shared memory (it reuses Ws and Xs), then out along the rows
+        // rows x slots through shared memory (it reuses the stages), then out along the rows
 #pragma unroll
-        for (int k = 0; k < TRELLIS_MMT_SLOTS/16; ++k) {
-            nvcuda::wmma::store_matrix_sync(Cs + warp*16*(TRELLIS_MMT_SLOTS + 4) + k*16, acc[k], TRELLIS_MMT_SLOTS + 4,
+        for (int l = 0; l < 2; ++l) {
+            nvcuda::wmma::store_matrix_sync(Cs + ws*16*(TRELLIS_MMT_SLOTS + 4) + (wt + l)*16, acc[l], TRELLIS_MMT_SLOTS + 4,
                     nvcuda::wmma::mem_row_major);
         }
         __syncthreads();
-        for (int u = threadIdx.x; u < TRELLIS_MMT_ROWS*TRELLIS_MMT_SLOTS; u += blockDim.x) {
-            const int r  = u % TRELLIS_MMT_ROWS;
-            const int tk = u / TRELLIS_MMT_ROWS;
+        for (int k = threadIdx.x; k < TRELLIS_MMT_ROWS*TRELLIS_MMT_SLOTS; k += TRELLIS_MMT_THREADS) {
+            const int r  = k % TRELLIS_MMT_ROWS;
+            const int tk = k / TRELLIS_MMT_ROWS;
             if (tk < nt && r < ns*16) {
                 const int slot = sl ? sl[t0 + tk] : t0 + tk;
                 z[((int64_t) slot*n_part + p)*m + ab*TRELLIS_MMT_ROWS + r] = Cs[r*(TRELLIS_MMT_SLOTS + 4) + tk];
@@ -2491,26 +2659,121 @@ static __device__ __forceinline__ void trellis_mmt_band(
     }
 }
 
-static __global__ void __launch_bounds__(4*WARP_SIZE) trellis_mmt_kernel(
+// the matrix of used expert e, part p (trellis_mmt_kernel, trellis_mmt_wdec_kernel)
+static __device__ __forceinline__ trellis_mat trellis_mmt_mat(
+        const uint16_t * codes, const int32_t * d, const half * gamma, const half * lut, const float * rbs, const int rbs_g,
+        const int im, const int m, const int n) {
+    trellis_mat M;
+    M.codes = codes + (uint32_t) d[2];
+    M.gamma = gamma + (int64_t) im*(m/16 + n/16);
+    M.tb    = lut + (uint32_t) d[3];
+    M.rbs   = rbs;
+    M.bits  = d[1];
+    M.a0    = (uint32_t) d[4];
+    M.a1    = (uint32_t) d[5];
+    M.colg  = d[6] == 1;
+    M.rbs_g = rbs_g;
+    return M;
+}
+
+// the hash table as floats and once per lane (tabr[idx*WARP_SIZE + lane]), for the general and the fast decoders
+static __device__ __forceinline__ void trellis_mmt_tables(const trellis_mat & M, const int kind, float * tab, half * tabr) {
+    if (kind == GGML_TRELLIS_KIND_HASH || kind == GGML_TRELLIS_KIND_VHASH) {
+        const int n_tab = kind == GGML_TRELLIS_KIND_HASH ? 127 : 256;
+        for (int k = threadIdx.x; k < n_tab; k += blockDim.x) {
+            tab[k] = __half2float(M.tb[k]);
+        }
+        __syncthreads();
+        uint4 * t4 = (uint4 *) tabr;
+        for (int w = threadIdx.x; w < n_tab*(WARP_SIZE/8); w += blockDim.x) {
+            const half2    h = __float2half2_rn(tab[w / (WARP_SIZE/8)]);
+            const uint32_t v = *(const uint32_t *) &h;
+            t4[w] = make_uint4(v, v, v, v);
+        }
+        __syncthreads();
+    }
+}
+
+// the F16 weights of a dense matrix for the tensor-core path, wd[p][row][col] (the values its decode stages): one tile row per thread
+static __global__ void __launch_bounds__(256) trellis_mmt_wdec_kernel(
         const uint16_t * __restrict__ codes, const int32_t * __restrict__ desc, const half * __restrict__ gamma,
-        const half * __restrict__ lut, const float * __restrict__ xr, float * __restrict__ z,
+        const half * __restrict__ lut, const float * __restrict__ rbs, half * __restrict__ wd,
+        const int m, const int n, const int rbs_g) {
+    extern __shared__ __align__(16) uint8_t wdec_smem[];
+    __shared__ float tab[256];
+    half * tabr = (half *) wdec_smem;
+
+    const int p  = blockIdx.y;
+    const int32_t * d = desc + p*GGML_TRELLIS_DESC;
+    const int kind = d[0];
+    const trellis_mat M = trellis_mmt_mat(codes, d, gamma, lut, rbs, rbs_g, p, m, n);
+    trellis_mmt_tables(M, kind, tab, tabr);
+
+    const int     Nb = n/16;
+    const int64_t u  = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
+    if (u >= (int64_t) (m/16)*Nb*16) {
+        return;
+    }
+    const int i = u % 16;
+    const int b = (u / 16) % Nb;
+    const int a = u / (16*Nb);
+
+    float wv[16];
+    float f;
+#define TRELLIS_WDEC_FAST(K_, B_) trellis_row_fast<K_, B_>(M, tabr, m, n, Nb, a, b, i, wv, f, nullptr, 0)
+    constexpr int H = GGML_TRELLIS_KIND_HASH;
+    constexpr int C = GGML_TRELLIS_KIND_VHASH;
+    switch (kind*16 + M.bits) {
+        case H*16 +  1: TRELLIS_WDEC_FAST(H,  1); break;
+        case H*16 +  2: TRELLIS_WDEC_FAST(H,  2); break;
+        case H*16 +  3: TRELLIS_WDEC_FAST(H,  3); break;
+        case H*16 +  4: TRELLIS_WDEC_FAST(H,  4); break;
+        case C*16 +  2: TRELLIS_WDEC_FAST(C,  2); break;
+        case C*16 +  3: TRELLIS_WDEC_FAST(C,  3); break;
+        case C*16 +  4: TRELLIS_WDEC_FAST(C,  4); break;
+        case C*16 +  5: TRELLIS_WDEC_FAST(C,  5); break;
+        case C*16 +  6: TRELLIS_WDEC_FAST(C,  6); break;
+        case C*16 +  7: TRELLIS_WDEC_FAST(C,  7); break;
+        case C*16 +  8: TRELLIS_WDEC_FAST(C,  8); break;
+        case C*16 +  9: TRELLIS_WDEC_FAST(C,  9); break;
+        case C*16 + 10: TRELLIS_WDEC_FAST(C, 10); break;
+        default:
+            switch (kind) {
+                case H:  trellis_row<H>(M, tab, m, n, Nb, a, b, i, wv, f); break;
+                case C:  trellis_row<C>(M, tab, m, n, Nb, a, b, i, wv, f); break;
+                default: trellis_row<GGML_TRELLIS_KIND_NVFP4>(M, tab, m, n, Nb, a, b, i, wv, f); break;
+            }
+            break;
+    }
+#undef TRELLIS_WDEC_FAST
+    half2 h[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        h[j] = __floats2half2_rn(wv[2*j]*f, wv[2*j + 1]*f);
+    }
+    uint4 * dst = (uint4 *) (wd + (int64_t) p*m*n + (int64_t) (a*16 + i)*n + b*16);
+    dst[0] = *(const uint4 *) (h + 0);
+    dst[1] = *(const uint4 *) (h + 4);
+}
+
+template <bool PRE>
+static __global__ void __launch_bounds__(TRELLIS_MMT_THREADS, 2) trellis_mmt_kernel(
+        const uint16_t * __restrict__ codes, const int32_t * __restrict__ desc, const half * __restrict__ gamma,
+        const half * __restrict__ lut, const half * __restrict__ wd, const half * __restrict__ xh, float * __restrict__ z,
         const float * __restrict__ rbs, const int32_t * __restrict__ uniq, const int32_t * __restrict__ offs,
         const int32_t * __restrict__ lists, const int32_t * __restrict__ n_uniq,
-        const int m, const int n, const int n_part, const int n_slot, const int rbs_g) {
-    constexpr int W_BYTES = 2*TRELLIS_MMT_ROWS*TRELLIS_MMT_LD*sizeof(half);
-    constexpr int C_BYTES = TRELLIS_MMT_ROWS*(TRELLIS_MMT_SLOTS + 4)*sizeof(float);
-    __shared__ __align__(32) uint8_t buf[W_BYTES > C_BYTES ? W_BYTES : C_BYTES];
+        const int m, const int n, const int n_part, const int n_slot, const int n_pass, const int rbs_g) {
+    extern __shared__ __align__(32) uint8_t mmt_smem[];
     __shared__ float tab[256];
-    static_assert(TRELLIS_MMT_SLOTS == TRELLIS_MMT_ROWS, "Ws and Xs share one layout");
 
     const int ab = blockIdx.x;
     const int p  = blockIdx.y;
     const int kz = blockIdx.z;
 
-    // dense: one pass of slots per block along z; MoE: one used expert per block, all its slots
+    // dense: n_pass slots per block along z; MoE: one used expert per block, all its slots
     int e     = 0;
-    int t_beg = kz*TRELLIS_MMT_SLOTS;
-    int cnt   = min(n_slot, t_beg + TRELLIS_MMT_SLOTS);
+    int t_beg = kz*n_pass;
+    int cnt   = min(n_slot, t_beg + n_pass);
     const int * sl = nullptr;
     if (uniq) {
         if (kz >= *n_uniq) {
@@ -2522,45 +2785,50 @@ static __global__ void __launch_bounds__(4*WARP_SIZE) trellis_mmt_kernel(
         cnt   = offs[kz + 1] - offs[kz];
     }
 
-    const int Mb = m/16;
-    const int Nb = n/16;
+    half  * Ws = (half *) mmt_smem;
+    half  * Xs = Ws + (PRE ? TRELLIS_MMT_XS : TRELLIS_MMT_WS)*TRELLIS_MMT_STAGE;
+    float * Cs = (float *) mmt_smem;
+
     const int im = e*n_part + p;
     const int32_t * d = desc + im*GGML_TRELLIS_DESC;
+    const trellis_mat M = trellis_mmt_mat(codes, d, gamma, lut, rbs, rbs_g, im, m, n);
+
+    if constexpr (PRE) {
+        trellis_mmt_band<GGML_TRELLIS_KIND_NVFP4, 0, true>(M, tab, nullptr, wd + (int64_t) p*m*n, xh, z, sl, t_beg, cnt, m, n, n_part, ab, p, Ws, Xs, Cs);
+        return;
+    }
+
     const int kind = d[0];
+    half * tabr = Xs + TRELLIS_MMT_XS*TRELLIS_MMT_STAGE;
+    trellis_mmt_tables(M, kind, tab, tabr);
 
-    trellis_mat M;
-    M.codes = codes + (uint32_t) d[2];
-    M.gamma = gamma + (int64_t) im*(Mb + Nb);
-    M.tb    = lut + (uint32_t) d[3];
-    M.rbs   = rbs;
-    M.bits  = d[1];
-    M.a0    = (uint32_t) d[4];
-    M.a1    = (uint32_t) d[5];
-    M.colg  = d[6] == 1;
-    M.rbs_g = rbs_g;
-
-    if (kind == GGML_TRELLIS_KIND_HASH || kind == GGML_TRELLIS_KIND_VHASH) {
-        for (int k = threadIdx.x; k < (kind == GGML_TRELLIS_KIND_HASH ? 127 : 256); k += blockDim.x) {
-            tab[k] = __half2float(M.tb[k]);
-        }
-        __syncthreads();
-    }
-
-    half  * Ws = (half *) buf;
-    half  * Xs = Ws + TRELLIS_MMT_ROWS*TRELLIS_MMT_LD;
-    float * Cs = (float *) buf;
-
-    switch (kind) {
-        case GGML_TRELLIS_KIND_HASH:
-            trellis_mmt_band<GGML_TRELLIS_KIND_HASH>(M, tab, xr, z, sl, t_beg, cnt, m, n, n_part, ab, p, Ws, Xs, Cs);
-            break;
-        case GGML_TRELLIS_KIND_VHASH:
-            trellis_mmt_band<GGML_TRELLIS_KIND_VHASH>(M, tab, xr, z, sl, t_beg, cnt, m, n, n_part, ab, p, Ws, Xs, Cs);
-            break;
+#define TRELLIS_MMT_BAND(K_, B_) trellis_mmt_band<K_, B_, false>(M, tab, tabr, nullptr, xh, z, sl, t_beg, cnt, m, n, n_part, ab, p, Ws, Xs, Cs)
+    constexpr int H = GGML_TRELLIS_KIND_HASH;
+    constexpr int C = GGML_TRELLIS_KIND_VHASH;
+    switch (kind*16 + M.bits) {
+        case H*16 +  1: TRELLIS_MMT_BAND(H,  1); break;
+        case H*16 +  2: TRELLIS_MMT_BAND(H,  2); break;
+        case H*16 +  3: TRELLIS_MMT_BAND(H,  3); break;
+        case H*16 +  4: TRELLIS_MMT_BAND(H,  4); break;
+        case C*16 +  2: TRELLIS_MMT_BAND(C,  2); break;
+        case C*16 +  3: TRELLIS_MMT_BAND(C,  3); break;
+        case C*16 +  4: TRELLIS_MMT_BAND(C,  4); break;
+        case C*16 +  5: TRELLIS_MMT_BAND(C,  5); break;
+        case C*16 +  6: TRELLIS_MMT_BAND(C,  6); break;
+        case C*16 +  7: TRELLIS_MMT_BAND(C,  7); break;
+        case C*16 +  8: TRELLIS_MMT_BAND(C,  8); break;
+        case C*16 +  9: TRELLIS_MMT_BAND(C,  9); break;
+        case C*16 + 10: TRELLIS_MMT_BAND(C, 10); break;
         default:
-            trellis_mmt_band<GGML_TRELLIS_KIND_NVFP4>(M, tab, xr, z, sl, t_beg, cnt, m, n, n_part, ab, p, Ws, Xs, Cs);
+            // other state widths and NVFP4 take the general decoder
+            switch (kind) {
+                case H:  TRELLIS_MMT_BAND(H, 0); break;
+                case C:  TRELLIS_MMT_BAND(C, 0); break;
+                default: TRELLIS_MMT_BAND(GGML_TRELLIS_KIND_NVFP4, 0); break;
+            }
             break;
     }
+#undef TRELLIS_MMT_BAND
 }
 
 // dynamic shared memory of the lean decode: the 64 KB of tables with BOTH (x in rows 128 .. 255), else the V1 table and at most TRELLIS_LEAN_XMAX values of x
@@ -2941,10 +3209,39 @@ static void trellis_mm_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst, 
         CUDA_CHECK(cudaGetLastError());
     }
     if (use_mmt) {
-        const dim3 grid((Mb + 3)/4, n_part, ids ? n_z : (n_slot + TRELLIS_MMT_SLOTS - 1)/TRELLIS_MMT_SLOTS);
-        trellis_mmt_kernel<<<grid, 4*WARP_SIZE, 0, stream>>>(
-            (const uint16_t *) codes->data, (const int32_t *) desc->data, (const half *) gamma->data,
-            (const half *) lut->data, xr_p, zb.get(), rbs_d, uniq, offs, lists, n_uniq, m, n, n_part, n_slot, rbs_g);
+        ggml_cuda_pool_alloc<half> xh(pool, (size_t) n*n_part*n_slot);
+        const int64_t n4 = (int64_t) n*n_part*n_slot/4;
+        trellis_mmt_xh_kernel<<<(int) std::min<int64_t>((n4 + 255)/256, 8*nsm), 256, 0, stream>>>((const float4 *) xr_p, (half2 *) xh.get(), n4);
+        CUDA_CHECK(cudaGetLastError());
+        // a dense weight that several passes of slots use is decoded once
+        const bool pre = !ids && n_slot > TRELLIS_MMT_SLOTS && (size_t) n_part*m*n*sizeof(half) <= TRELLIS_MMT_PRE_MAX;
+        ggml_cuda_pool_alloc<half> wd(pool, pre ? (size_t) n_part*m*n : 1);
+        if (pre) {
+            const int64_t units = (int64_t) Mb*Nb*16;
+            trellis_mmt_wdec_kernel<<<dim3((unsigned) ((units + 255)/256), n_part), 256, 256*WARP_SIZE*sizeof(half), stream>>>(
+                (const uint16_t *) codes->data, (const int32_t *) desc->data, (const half *) gamma->data,
+                (const half *) lut->data, rbs_d, wd.get(), m, n, rbs_g);
+            CUDA_CHECK(cudaGetLastError());
+        }
+        // a dense weight with few bands takes fewer slots per block, so that every SM gets blocks
+        int n_pass = TRELLIS_MMT_SLOTS;
+        while (!ids && n_pass > 16 && (int64_t) ((Mb + 3)/4)*n_part*((n_slot + n_pass - 1)/n_pass) < 2*nsm) {
+            n_pass /= 2;
+        }
+        const dim3 grid((Mb + 3)/4, n_part, ids ? n_z : (n_slot + n_pass - 1)/n_pass);
+        auto launch = [&](auto pre_c) {
+            constexpr bool PRE = decltype(pre_c)::value;
+            const size_t smem = trellis_mmt_smem(PRE);
+            CUDA_SET_SHARED_MEMORY_LIMIT(trellis_mmt_kernel<PRE>, smem);
+            trellis_mmt_kernel<PRE><<<grid, TRELLIS_MMT_THREADS, smem, stream>>>(
+                (const uint16_t *) codes->data, (const int32_t *) desc->data, (const half *) gamma->data,
+                (const half *) lut->data, wd.get(), xh.get(), zb.get(), rbs_d, uniq, offs, lists, n_uniq, m, n, n_part, n_slot, n_pass, rbs_g);
+        };
+        if (pre) {
+            launch(std::true_type{});
+        } else {
+            launch(std::false_type{});
+        }
         CUDA_CHECK(cudaGetLastError());
     } else if (leanmc_r) {
         with_leanmc([&](auto kernel, int) {

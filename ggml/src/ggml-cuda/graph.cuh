@@ -5,6 +5,7 @@
 #include "common.cuh"
 
 #include <algorithm>
+#include <memory>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -42,9 +43,13 @@ struct ggml_cuda_graph_instance {
 struct ggml_cuda_graph {
 #ifdef USE_CUDA_GRAPH
     ~ggml_cuda_graph() {
+        clear_instances();
+    }
+    void clear_instances() {
         for (cudaGraphExec_t instance : instances) {
             CUDA_CHECK(cudaGraphExecDestroy(instance));
         }
+        instances.clear();
     }
     // the ggml graph is captured as a series of CUDA graphs, so the GPU can run one chunk while the next is enqueued
     std::vector<ggml_cuda_graph_instance> instances;
@@ -61,6 +66,17 @@ struct ggml_cuda_graph {
         size_t   node_src_nb[GGML_MAX_SRC][GGML_MAX_DIMS];
     };
     std::vector<node_properties> node_props;
+
+    // the form before the last change, still captured, so a graph that alternates two forms replays both; alt_swapped: the last change went back to it
+    std::unique_ptr<ggml_cuda_graph> alt;
+    bool alt_swapped = false;
+
+    void swap_alt() {
+        std::swap(instances,       alt->instances);
+        std::swap(node_props,      alt->node_props);
+        std::swap(warmup_complete, alt->warmup_complete);
+        std::swap(uid,             alt->uid);
+    }
 
     bool is_enabled() const {
         static const bool disable_cuda_graphs_due_to_env = (getenv("GGML_CUDA_DISABLE_GRAPHS") != nullptr);

@@ -39,10 +39,19 @@ void ggml_mem_ranges_reset(ggml_mem_ranges_t mrs);
 // add src or dst ranges to track
 bool ggml_mem_ranges_add(ggml_mem_ranges_t mrs, const struct ggml_tensor * tensor);
 
+// add the range of a tensor that is read or written
+bool ggml_mem_ranges_add_src(ggml_mem_ranges_t mrs, const struct ggml_tensor * tensor);
+bool ggml_mem_ranges_add_dst(ggml_mem_ranges_t mrs, const struct ggml_tensor * tensor);
+
 // return false if:
 // - new src range overlaps with any existing dst range
 // - new dst range overlaps with any existing range (src or dst)
 bool ggml_mem_ranges_check(ggml_mem_ranges_t mrs, const struct ggml_tensor * tensor);
+
+// return false if the range of a tensor that is read overlaps with any existing dst range, or the range of a tensor that
+// is written with any existing range
+bool ggml_mem_ranges_check_src(ggml_mem_ranges_t mrs, const struct ggml_tensor * tensor);
+bool ggml_mem_ranges_check_dst(ggml_mem_ranges_t mrs, const struct ggml_tensor * tensor);
 
 // reorder the nodes in the graph to improve concurrency, while respecting the fusions of a device with props
 //

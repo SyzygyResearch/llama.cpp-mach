@@ -2739,6 +2739,7 @@ bool ggml_op_alloc_size_may_expand(enum ggml_op op) {
         case GGML_OP_MACH1_DA_MM:
         case GGML_OP_MACH1_DA_EMBED:
         case GGML_OP_MACH1_D4_MM:
+        case GGML_OP_TRELLIS_MM:
             return true;
         default:
             return false;

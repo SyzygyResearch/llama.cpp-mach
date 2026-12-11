@@ -152,7 +152,8 @@ int ggml_metal_pipeline_max_theads_per_threadgroup(struct ggml_metal_pipeline_wi
     X(ARGSORT,         argsort)        \
     X(POOL,            pool)           \
     X(MISC,            misc)           \
-    X(MACH1,           mach1)
+    X(MACH1,           mach1)          \
+    X(TRELLIS,         trellis)
 
 enum ggml_metal_lib_kind {
 #define X(e, s) GGML_METAL_LIB_##e,
@@ -836,12 +837,152 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_compile_pipeline(ggml_
 // MTLComputeCommandEncoder wrapper
 //
 
+enum ggml_metal_rec_op {
+    GGML_METAL_REC_PIPELINE,
+    GGML_METAL_REC_BYTES,
+    GGML_METAL_REC_BUFFER,
+    GGML_METAL_REC_TG_MEM,
+    GGML_METAL_REC_DISPATCH,
+    GGML_METAL_REC_BARRIER,
+    GGML_METAL_REC_END,
+};
+
+struct ggml_metal_rec_cmd {
+    int32_t op;
+    int32_t idx;
+    void *  obj;  // the pipeline state or the buffer
+    size_t  a;    // the buffer offset, the offset of the bytes in rec->bytes or the threadgroup memory size
+    size_t  n;    // the size of the bytes
+    int32_t g[6]; // the threadgroups and the threads per threadgroup of a dispatch
+};
+
+// the buffer slots of an encoder: a command that sets what a slot already holds is not recorded
+#define GGML_METAL_REC_SLOTS 32
+
+struct ggml_metal_rec {
+    bool concurrent;
+
+    struct ggml_metal_rec_cmd * cmds;
+    size_t n_cmds;
+    size_t cap_cmds;
+
+    uint8_t * bytes;
+    size_t n_bytes;
+    size_t cap_bytes;
+
+    int n_encoders;
+
+    // the state of the encoder being recorded
+    void * cur_pipeline;
+    void * cur_obj[GGML_METAL_REC_SLOTS];
+    size_t cur_offs[GGML_METAL_REC_SLOTS];
+    size_t cur_tg_mem[GGML_METAL_REC_SLOTS];
+};
+
+ggml_metal_rec_t ggml_metal_rec_init(void) {
+    return calloc(1, sizeof(struct ggml_metal_rec));
+}
+
+void ggml_metal_rec_free(ggml_metal_rec_t rec) {
+    if (rec) {
+        free(rec->cmds);
+        free(rec->bytes);
+        free(rec);
+    }
+}
+
+static void ggml_metal_rec_clear_state(ggml_metal_rec_t rec) {
+    rec->cur_pipeline = NULL;
+    memset(rec->cur_obj,    0, sizeof(rec->cur_obj));
+    memset(rec->cur_offs,   0, sizeof(rec->cur_offs));
+    memset(rec->cur_tg_mem, 0, sizeof(rec->cur_tg_mem));
+}
+
+void ggml_metal_rec_reset(ggml_metal_rec_t rec) {
+    rec->n_cmds     = 0;
+    rec->n_bytes    = 0;
+    rec->n_encoders = 0;
+    ggml_metal_rec_clear_state(rec);
+}
+
+int ggml_metal_rec_n_encoders(ggml_metal_rec_t rec) {
+    return rec->n_encoders;
+}
+
+static struct ggml_metal_rec_cmd * ggml_metal_rec_push(ggml_metal_rec_t rec, enum ggml_metal_rec_op op, int idx) {
+    if (rec->n_cmds == rec->cap_cmds) {
+        rec->cap_cmds = rec->cap_cmds ? 2*rec->cap_cmds : 4096;
+        rec->cmds = realloc(rec->cmds, rec->cap_cmds*sizeof(struct ggml_metal_rec_cmd));
+        GGML_ASSERT(rec->cmds);
+    }
+    struct ggml_metal_rec_cmd * c = &rec->cmds[rec->n_cmds++];
+    memset(c, 0, sizeof(*c));
+    c->op  = op;
+    c->idx = idx;
+    return c;
+}
+
+static _Atomic uint64_t g_ggml_metal_buffer_gen = 0;
+
+uint64_t ggml_metal_buffer_generation(void) {
+    return atomic_load(&g_ggml_metal_buffer_gen);
+}
+
+void ggml_metal_rec_replay(ggml_metal_rec_t rec, ggml_metal_cmd_buf_t cmd_buf_raw, int i0, int i1) {
+    id<MTLCommandBuffer> cmd_buf = (id<MTLCommandBuffer>) cmd_buf_raw;
+
+    id<MTLComputeCommandEncoder> enc = rec->concurrent ?
+        [cmd_buf computeCommandEncoderWithDispatchType: MTLDispatchTypeConcurrent] : [cmd_buf computeCommandEncoder];
+
+    int e = 0;
+    for (size_t i = 0; i < rec->n_cmds && e < i1; ++i) {
+        const struct ggml_metal_rec_cmd * c = &rec->cmds[i];
+        if (c->op == GGML_METAL_REC_END) {
+            e++;
+            if (e > i0 && e < i1) {
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            }
+            continue;
+        }
+        if (e < i0) {
+            continue;
+        }
+        switch (c->op) {
+            case GGML_METAL_REC_PIPELINE: [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>) c->obj]; break;
+            case GGML_METAL_REC_BYTES:    [enc setBytes:rec->bytes + c->a length:c->n atIndex:c->idx]; break;
+            case GGML_METAL_REC_BUFFER:   [enc setBuffer:(__bridge id<MTLBuffer>) c->obj offset:c->a atIndex:c->idx]; break;
+            case GGML_METAL_REC_TG_MEM:   [enc setThreadgroupMemoryLength:c->a atIndex:c->idx]; break;
+            case GGML_METAL_REC_DISPATCH:
+                [enc dispatchThreadgroups:MTLSizeMake(c->g[0], c->g[1], c->g[2]) threadsPerThreadgroup:MTLSizeMake(c->g[3], c->g[4], c->g[5])];
+                break;
+            case GGML_METAL_REC_BARRIER:  [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; break;
+            default: GGML_ABORT("unknown recorded command");
+        }
+    }
+
+    [enc endEncoding];
+}
+
 struct ggml_metal_encoder {
     id<MTLComputeCommandEncoder> obj;
+
+    bool concurrent;
+
+    ggml_metal_rec_t rec;
 };
+
+void ggml_metal_encoder_set_rec(ggml_metal_encoder_t encoder, ggml_metal_rec_t rec) {
+    encoder->rec = rec;
+    if (rec) {
+        rec->concurrent = encoder->concurrent;
+        ggml_metal_rec_clear_state(rec);
+    }
+}
 
 ggml_metal_encoder_t ggml_metal_encoder_init(ggml_metal_cmd_buf_t cmd_buf_raw, bool concurrent) {
     ggml_metal_encoder_t res = calloc(1, sizeof(struct ggml_metal_encoder));
+
+    res->concurrent = concurrent;
 
     id<MTLCommandBuffer> cmd_buf = (id<MTLCommandBuffer>) cmd_buf_raw;
 
@@ -877,14 +1018,48 @@ void ggml_metal_encoder_set_pipeline(ggml_metal_encoder_t encoder, struct ggml_m
     }
 
     [encoder->obj setComputePipelineState:pipeline.pipeline->obj];
+
+    ggml_metal_rec_t rec = encoder->rec;
+    if (rec && rec->cur_pipeline != (__bridge void *) pipeline.pipeline->obj) {
+        rec->cur_pipeline = (__bridge void *) pipeline.pipeline->obj;
+        ggml_metal_rec_push(rec, GGML_METAL_REC_PIPELINE, 0)->obj = rec->cur_pipeline;
+    }
 }
 
 void ggml_metal_encoder_set_bytes(ggml_metal_encoder_t encoder, void * data, size_t size, int idx) {
     [encoder->obj setBytes:data length:size atIndex:idx];
+
+    ggml_metal_rec_t rec = encoder->rec;
+    if (rec) {
+        if (rec->n_bytes + size > rec->cap_bytes) {
+            rec->cap_bytes = MAX(2*rec->cap_bytes, rec->n_bytes + size + 65536);
+            rec->bytes = realloc(rec->bytes, rec->cap_bytes);
+            GGML_ASSERT(rec->bytes);
+        }
+        memcpy(rec->bytes + rec->n_bytes, data, size);
+        struct ggml_metal_rec_cmd * c = ggml_metal_rec_push(rec, GGML_METAL_REC_BYTES, idx);
+        c->a = rec->n_bytes;
+        c->n = size;
+        rec->n_bytes += GGML_PAD(size, 16);
+        if (idx < GGML_METAL_REC_SLOTS) {
+            rec->cur_obj[idx] = NULL;
+        }
+    }
 }
 
 void ggml_metal_encoder_set_buffer(ggml_metal_encoder_t encoder, struct ggml_metal_buffer_id buffer, int idx) {
     [encoder->obj setBuffer:buffer.metal offset:buffer.offs atIndex:idx];
+
+    ggml_metal_rec_t rec = encoder->rec;
+    if (rec && (idx >= GGML_METAL_REC_SLOTS || rec->cur_obj[idx] != buffer.metal || rec->cur_offs[idx] != buffer.offs)) {
+        struct ggml_metal_rec_cmd * c = ggml_metal_rec_push(rec, GGML_METAL_REC_BUFFER, idx);
+        c->obj = buffer.metal;
+        c->a   = buffer.offs;
+        if (idx < GGML_METAL_REC_SLOTS) {
+            rec->cur_obj[idx]  = buffer.metal;
+            rec->cur_offs[idx] = buffer.offs;
+        }
+    }
 }
 
 void ggml_metal_encoder_set_threadgroup_memory_size(ggml_metal_encoder_t encoder, size_t size, int idx) {
@@ -892,18 +1067,46 @@ void ggml_metal_encoder_set_threadgroup_memory_size(ggml_metal_encoder_t encoder
     GGML_ASSERT(size % 16 == 0);
 
     [encoder->obj setThreadgroupMemoryLength:size atIndex:idx];
+
+    ggml_metal_rec_t rec = encoder->rec;
+    if (rec && (idx >= GGML_METAL_REC_SLOTS || rec->cur_tg_mem[idx] != size)) {
+        ggml_metal_rec_push(rec, GGML_METAL_REC_TG_MEM, idx)->a = size;
+        if (idx < GGML_METAL_REC_SLOTS) {
+            rec->cur_tg_mem[idx] = size;
+        }
+    }
 }
 
 void ggml_metal_encoder_dispatch_threadgroups(ggml_metal_encoder_t encoder, int tg0, int tg1, int tg2, int tptg0, int tptg1, int tptg2) {
     [encoder->obj dispatchThreadgroups:MTLSizeMake(tg0, tg1, tg2) threadsPerThreadgroup:MTLSizeMake(tptg0, tptg1, tptg2)];
+
+    if (encoder->rec) {
+        struct ggml_metal_rec_cmd * c = ggml_metal_rec_push(encoder->rec, GGML_METAL_REC_DISPATCH, 0);
+        c->g[0] = tg0;
+        c->g[1] = tg1;
+        c->g[2] = tg2;
+        c->g[3] = tptg0;
+        c->g[4] = tptg1;
+        c->g[5] = tptg2;
+    }
 }
 
 void ggml_metal_encoder_memory_barrier(ggml_metal_encoder_t encoder) {
     [encoder->obj memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+    if (encoder->rec) {
+        ggml_metal_rec_push(encoder->rec, GGML_METAL_REC_BARRIER, 0);
+    }
 }
 
 void ggml_metal_encoder_end_encoding(ggml_metal_encoder_t encoder) {
     [encoder->obj endEncoding];
+
+    if (encoder->rec) {
+        ggml_metal_rec_push(encoder->rec, GGML_METAL_REC_END, 0);
+        encoder->rec->n_encoders++;
+        encoder->rec = NULL;
+    }
 }
 
 struct ggml_metal_device {
@@ -2070,6 +2273,29 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             return has_simdgroup_reduction && op->src[2]->ne[0] % 64 == 0 && ggml_is_contiguous(op->src[2]);
         case GGML_OP_MACH1_EMBED_GATHER:
             return op->ne[0] % 64 == 0;
+        case GGML_OP_TRELLIS_MM:
+            {
+                // the weight placement asks with the weight as the only source
+                if (op->src[6] == NULL) {
+                    return has_simdgroup_reduction && dev->props.max_theadgroup_memory_size >= 32768;
+                }
+                const int64_t n_part  = ggml_get_op_params_i32(op, 1);
+                const int64_t rot_in  = ggml_get_op_params_i32(op, 2);
+                const int64_t rot_out = ggml_get_op_params_i32(op, 3);
+                return has_simdgroup_reduction && dev->props.max_theadgroup_memory_size >= 32768 &&
+                    op->src[6]->nb[0] == sizeof(float) && rot_in <= 6144 && rot_out <= 6144 &&
+                    op->src[1]->ne[1]/n_part <= 2048;
+            }
+        case GGML_OP_TRELLIS_GET_ROWS:
+            {
+                const int64_t n     = ggml_get_op_params_i32(op, 0);
+                const int64_t chunk = ggml_get_op_params_i32(op, 1);
+                if (chunk <= 0) {
+                    return true;
+                }
+                const int64_t nc = n/chunk;
+                return n <= 4096 && nc*nc*sizeof(float) <= 4096;
+            }
         case GGML_OP_MACH1_DA_MM:
         case GGML_OP_MACH1_DA_EMBED:
             {
@@ -2470,6 +2696,8 @@ ggml_metal_buffer_t ggml_metal_buffer_map(ggml_metal_device_t dev, void * ptr, s
 }
 
 void ggml_metal_buffer_free(ggml_metal_buffer_t buf) {
+    atomic_fetch_add(&g_ggml_metal_buffer_gen, 1);
+
     @autoreleasepool {
         ggml_metal_device_rsets_rm(buf->dev, buf->rset);
 

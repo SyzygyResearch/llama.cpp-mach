@@ -20,6 +20,21 @@
 // max number of MTLCommandBuffer used to submit a graph for processing
 #define GGML_METAL_MAX_COMMAND_BUFFERS 8
 
+// the graphs whose commands are kept to replay
+#define GGML_METAL_MAX_GRAPH_RECS 64
+
+// the commands encoded for a graph: valid while the scheduler passes the same graph (the same uid), the buffers are the
+// same and the fusion setting is the same
+struct ggml_metal_graph_rec {
+    uint64_t uid;
+    uint64_t buf_gen;
+    uint64_t last_use;
+    bool     fusion;
+    int      n_nodes;
+
+    ggml_metal_rec_t rec;
+};
+
 struct ggml_metal_command_buffer {
     id<MTLCommandBuffer> obj;
 };
@@ -44,6 +59,11 @@ struct ggml_metal {
     int debug_graph;
 
     struct ggml_metal_fusion_info * finfo;
+
+    // replay the commands recorded for a graph when it is computed again (GGML_METAL_GRAPH_REPLAY_DISABLE turns it off)
+    bool use_replay;
+    uint64_t n_computes;
+    struct ggml_metal_graph_rec graph_recs[GGML_METAL_MAX_GRAPH_RECS];
 
     // capture state
     int capture_compute;
@@ -152,6 +172,8 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
             res->use_graph_optimize = false;
         }
 
+        res->use_replay = getenv("GGML_METAL_GRAPH_REPLAY_DISABLE") == NULL && res->debug_graph == 0;
+
         res->finfo = ggml_metal_device_get_fusion_info(dev);
         if (ggml_metal_fusion_info_stats(res->finfo)) {
             ggml_metal_fusion_info_labels_init(res->finfo);
@@ -161,6 +183,7 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
         GGML_LOG_INFO("%s: use fusion         = %s\n", __func__, ggml_metal_fusion_info_enabled(res->finfo) ? "true" : "false");
         GGML_LOG_INFO("%s: use concurrency    = %s\n", __func__, res->use_concurrency    ? "true" : "false");
         GGML_LOG_INFO("%s: use graph optimize = %s\n", __func__, res->use_graph_optimize ? "true" : "false");
+        GGML_LOG_INFO("%s: use graph replay   = %s\n", __func__, res->use_replay         ? "true" : "false");
 
         res->capture_compute = 0;
         res->capture_started = false;
@@ -218,6 +241,10 @@ void ggml_metal_free(ggml_metal_t ctx) {
     if (ctx->pipelines_ext) {
         ggml_metal_pipelines_free(ctx->pipelines_ext);
         ctx->pipelines_ext = nil;
+    }
+
+    for (int i = 0; i < GGML_METAL_MAX_GRAPH_RECS; ++i) {
+        ggml_metal_rec_free(ctx->graph_recs[i].rec);
     }
 
     if (ggml_metal_fusion_info_debug(ctx->finfo) > 0) {
@@ -471,6 +498,44 @@ bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, con
     }
 }
 
+// the commands recorded for gf, if it is the graph they were recorded for and nothing they bind changed
+static struct ggml_metal_graph_rec * ggml_metal_graph_rec_find(ggml_metal_t ctx, const struct ggml_cgraph * gf) {
+    if (!ctx->use_replay || gf->uid == 0) {
+        return NULL;
+    }
+    for (int i = 0; i < GGML_METAL_MAX_GRAPH_RECS; ++i) {
+        struct ggml_metal_graph_rec * gr = &ctx->graph_recs[i];
+        if (gr->rec && gr->uid == gf->uid && gr->n_nodes == gf->n_nodes && gr->buf_gen == ggml_metal_buffer_generation() &&
+            gr->fusion == ggml_metal_fusion_info_enabled(ctx->finfo) && ggml_metal_rec_n_encoders(gr->rec) > 0) {
+            return gr;
+        }
+    }
+    return NULL;
+}
+
+// the slot to record the commands of gf in: the one used least recently
+static struct ggml_metal_graph_rec * ggml_metal_graph_rec_new(ggml_metal_t ctx, const struct ggml_cgraph * gf) {
+    if (!ctx->use_replay || gf->uid == 0) {
+        return NULL;
+    }
+    struct ggml_metal_graph_rec * gr = &ctx->graph_recs[0];
+    for (int i = 1; i < GGML_METAL_MAX_GRAPH_RECS; ++i) {
+        if (ctx->graph_recs[i].last_use < gr->last_use) {
+            gr = &ctx->graph_recs[i];
+        }
+    }
+    if (!gr->rec) {
+        gr->rec = ggml_metal_rec_init();
+    }
+    ggml_metal_rec_reset(gr->rec);
+    gr->uid      = gf->uid;
+    gr->n_nodes  = gf->n_nodes;
+    gr->buf_gen  = ggml_metal_buffer_generation();
+    gr->fusion   = ggml_metal_fusion_info_enabled(ctx->finfo);
+    gr->last_use = ++ctx->n_computes;
+    return gr;
+}
+
 enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph * gf) {
     if (ctx->has_error) {
         GGML_LOG_ERROR("%s: backend is in error state from a previous command buffer failure - recreate the backend to recover\n", __func__);
@@ -509,11 +574,8 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
 
             int i = 0;
             for (int cb_idx = 0; cb_idx < n_cb; ++cb_idx) {
-                const int target = MIN(n_main + cb_idx*n_per_cb, gf->n_nodes);
-                while (i < target) {
-                    i += ggml_metal_fusion_max(gf, i);
-                }
-                ctx->cb_start[cb_idx] = MIN(i, gf->n_nodes);
+                i = ggml_metal_fusion_split(gf, i, MIN(n_main + cb_idx*n_per_cb, gf->n_nodes));
+                ctx->cb_start[cb_idx] = i;
             }
             ctx->cb_start[n_cb] = gf->n_nodes;
         }
@@ -569,13 +631,35 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
         if (n_cb == 1 && ctx->abort_callback == NULL && !use_capture) {
             const int n_nodes_chunk = 256;
 
+            // a graph computed again: its recorded commands, in command buffers of 1, 2, 4, ... recorded encoders so the
+            // GPU starts early
+            struct ggml_metal_graph_rec * gr = ggml_metal_graph_rec_find(ctx, gf);
+            if (gr) {
+                gr->last_use = ++ctx->n_computes;
+
+                const int n_enc = ggml_metal_rec_n_encoders(gr->rec);
+                for (int e0 = 0, n = 1; e0 < n_enc; e0 += n, n *= 2) {
+                    id<MTLCommandBuffer> cmd_buf = [queue commandBufferWithUnretainedReferences];
+                    [cmd_buf retain];
+                    [cmd_buf enqueue];
+
+                    ggml_metal_rec_replay(gr->rec, cmd_buf, e0, MIN(e0 + n, n_enc));
+
+                    [cmd_buf commit];
+
+                    [ctx->cmd_bufs_ext addObject:cmd_buf];
+
+                    ctx->cmd_buf_last = cmd_buf;
+                }
+
+                return GGML_STATUS_SUCCESS;
+            }
+
+            gr = ggml_metal_graph_rec_new(ctx, gf);
+
             for (int i0 = 0; i0 < gf->n_nodes; ) {
                 // a fusion cannot span two command buffers, so a chunk ends at the end of a fusable group
-                int i1 = i0;
-                while (i1 < MIN(i0 + n_nodes_chunk, gf->n_nodes)) {
-                    i1 += ggml_metal_fusion_max(gf, i1);
-                }
-                i1 = MIN(i1, gf->n_nodes);
+                const int i1 = ggml_metal_fusion_split(gf, i0, MIN(i0 + n_nodes_chunk, gf->n_nodes));
 
                 id<MTLCommandBuffer> cmd_buf = [queue commandBufferWithUnretainedReferences];
                 [cmd_buf retain];
@@ -583,6 +667,10 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
 
                 ggml_metal_op_t ctx_op = ggml_metal_op_init(ctx->dev, cmd_buf, gf, ctx->finfo, i0, i1,
                         ctx->use_concurrency, false, ctx->debug_graph);
+
+                if (gr) {
+                    ggml_metal_op_set_rec(ctx_op, gr->rec);
+                }
 
                 for (int idx = 0; idx < ggml_metal_op_n_nodes(ctx_op); ++idx) {
                     const int res = ggml_metal_op_encode(ctx_op, idx);

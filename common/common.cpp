@@ -1274,6 +1274,22 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
 }
 
+// the model's devices (all devices when the list is empty) include a CUDA GPU
+static bool common_has_cuda_gpu(const ggml_backend_dev_t * devices) {
+    const size_t n = devices ? SIZE_MAX : ggml_backend_dev_count();
+    for (size_t i = 0; i < n; ++i) {
+        ggml_backend_dev_t dev = devices ? devices[i] : ggml_backend_dev_get(i);
+        if (dev == nullptr) {
+            break;
+        }
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU && reg && strcmp(ggml_backend_reg_name(reg), "CUDA") == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 common_init_result::common_init_result(common_params & params, bool model_only) :
     pimpl(new impl{}) {
     auto mparams = common_model_params_to_llama(params);
@@ -1374,6 +1390,11 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         params.sampling.logit_bias.insert(
                 params.sampling.logit_bias.end(),
                 params.sampling.logit_bias_eog.begin(), params.sampling.logit_bias_eog.end());
+    }
+
+    if (params.sampling.backend_sampling_auto) {
+        params.sampling.backend_sampling      = mparams.n_gpu_layers != 0 && common_has_cuda_gpu(mparams.devices);
+        params.sampling.backend_sampling_auto = false;
     }
 
     // init the backend samplers as part of the context creation

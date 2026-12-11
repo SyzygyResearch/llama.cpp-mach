@@ -2997,3 +2997,32 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mach1(ggml_metal
 
     return res;
 }
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_trellis(ggml_metal_library_t lib, const char * base, int ns, int epi, int paths) {
+    char name[256];
+
+    if (ns < 0) {
+        snprintf(name, 256, "%s", base);
+    } else {
+        snprintf(name, 256, "%s_ns=%d_epi=%d_paths=%d", base, ns, epi, paths);
+    }
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        ggml_metal_cv_t cv = nullptr;
+        if (ns >= 0) {
+            cv = ggml_metal_cv_init();
+            ggml_metal_cv_set_int32(cv, ns,    FC_TRELLIS + 0);
+            ggml_metal_cv_set_int32(cv, epi,   FC_TRELLIS + 1);
+            ggml_metal_cv_set_int32(cv, paths, FC_TRELLIS + 2);
+        }
+
+        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+
+        if (cv) {
+            ggml_metal_cv_free(cv);
+        }
+    }
+
+    return res;
+}

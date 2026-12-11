@@ -289,6 +289,220 @@ static void top_k_radix_cuda(
     }
 }
 
+// split top k: every block keeps the top k of its part of the row, then one block per row selects from the parts
+#define TOP_K_SPLIT_BLOCK_SIZE  256
+#define TOP_K_SPLIT_PART_ITEMS  16
+#define TOP_K_SPLIT_MERGE_ITEMS 32
+#define TOP_K_SPLIT_MAX_K       128
+
+// exclusive sum of v over the threads of the block
+static __device__ __forceinline__ int top_k_block_exclusive_sum(int v, int * warp_sums) {
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    const int lane = threadIdx.x % warp_size;
+    const int warp = threadIdx.x / warp_size;
+
+    const int incl = warp_prefix_inclusive_sum<int, warp_size>(v);
+    if (lane == warp_size - 1) {
+        warp_sums[warp] = incl;
+    }
+    __syncthreads();
+    int excl = incl - v;
+    for (int w = 0; w < warp; ++w) {
+        excl += warp_sums[w];
+    }
+    return excl;
+}
+
+// narrows prefix and mask to the bin of the rank-th largest key of the items in ok, returns the number of items in that bin
+template<int BLOCK_SIZE, int ITEMS>
+static __device__ __forceinline__ int top_k_block_radix(
+        const uint32_t (&key)[ITEMS], const bool (&ok)[ITEMS], uint32_t & prefix, uint32_t & mask, int & rank) {
+    constexpr int RADIX_BITS = 8;
+    constexpr int NBINS      = 1 << RADIX_BITS;
+    constexpr int warp_size  = ggml_cuda_get_physical_warp_size();
+    static_assert(BLOCK_SIZE == NBINS, "one thread per bin");
+    __shared__ int histogram[NBINS];
+    __shared__ int warp_sums[BLOCK_SIZE / warp_size];
+    __shared__ int selected[3];
+
+    const int tid = threadIdx.x;
+    int nsel = 0;
+    for (int shift = 32 - RADIX_BITS; shift >= 0; shift -= RADIX_BITS) {
+        histogram[tid] = 0;
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < ITEMS; ++i) {
+            if (ok[i] && (key[i] & mask) == prefix) {
+                atomicAdd(&histogram[(key[i] >> shift) & (NBINS - 1)], 1);
+            }
+        }
+        __syncthreads();
+
+        // the threads take the bins from the top, so the exclusive sum counts the items above the bin
+        const int bin   = NBINS - 1 - tid;
+        const int count = histogram[bin];
+        const int above = top_k_block_exclusive_sum(count, warp_sums);
+        if (above < rank && rank <= above + count) {
+            selected[0] = bin;
+            selected[1] = above;
+            selected[2] = count;
+        }
+        __syncthreads();
+
+        prefix |= (uint32_t) selected[0] << shift;
+        mask   |= (uint32_t) (NBINS - 1) << shift;
+        rank   -= selected[1];
+        nsel    = selected[2];
+        if (nsel == rank) {
+            break;
+        }
+    }
+    return nsel;
+}
+
+// marks in take the k largest keys of the items in take, equal keys go to the lowest columns
+template<int BLOCK_SIZE, int ITEMS>
+static __device__ __forceinline__ void top_k_block_select(
+        const uint32_t (&key)[ITEMS], const int (&col)[ITEMS], bool (&take)[ITEMS], int k) {
+    uint32_t prefix = 0;
+    uint32_t mask   = 0;
+    int      rank   = k;
+    const int nsel = top_k_block_radix<BLOCK_SIZE, ITEMS>(key, take, prefix, mask, rank);
+
+    // more items than rank share the prefix only when their keys are equal
+    uint32_t col_prefix = 0;
+    uint32_t col_mask   = 0;
+    if (nsel > rank) {
+        uint32_t col_key[ITEMS];
+        bool     tie[ITEMS];
+#pragma unroll
+        for (int i = 0; i < ITEMS; ++i) {
+            col_key[i] = ~(uint32_t) col[i];
+            tie[i]     = take[i] && key[i] == prefix;
+        }
+        top_k_block_radix<BLOCK_SIZE, ITEMS>(col_key, tie, col_prefix, col_mask, rank);
+    }
+
+#pragma unroll
+    for (int i = 0; i < ITEMS; ++i) {
+        const uint32_t masked = key[i] & mask;
+        take[i] = take[i] && (masked > prefix || (masked == prefix && (~(uint32_t) col[i] & col_mask) >= col_prefix));
+    }
+}
+
+template<int BLOCK_SIZE, int ITEMS>
+static __global__ void top_k_split_part(
+        const float * __restrict__ src, uint32_t * __restrict__ part_keys, int * __restrict__ part_cols, int ncols, int k) {
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    __shared__ int warp_sums[BLOCK_SIZE / warp_size];
+
+    const int64_t row   = blockIdx.x;
+    const int part      = blockIdx.y;
+    const int col_begin = part * BLOCK_SIZE * ITEMS;
+    const float * row_src = src + row * ncols;
+
+    uint32_t key[ITEMS];
+    int      col[ITEMS];
+    bool     take[ITEMS];
+#pragma unroll
+    for (int i = 0; i < ITEMS; ++i) {
+        col[i]  = col_begin + i * BLOCK_SIZE + threadIdx.x;
+        take[i] = col[i] < ncols;
+        key[i]  = take[i] ? top_k_float_to_ordered(row_src[col[i]]) : 0;
+    }
+
+    const int k_part = min(k, ncols - col_begin);
+    top_k_block_select<BLOCK_SIZE, ITEMS>(key, col, take, k_part);
+
+    int ntake = 0;
+#pragma unroll
+    for (int i = 0; i < ITEMS; ++i) {
+        ntake += take[i];
+    }
+    int pos = top_k_block_exclusive_sum(ntake, warp_sums);
+
+    const size_t offset = ((size_t) row * gridDim.y + part) * k;
+#pragma unroll
+    for (int i = 0; i < ITEMS; ++i) {
+        if (take[i]) {
+            part_keys[offset + pos] = key[i];
+            part_cols[offset + pos] = col[i];
+            pos++;
+        }
+    }
+    for (int j = k_part + threadIdx.x; j < k; j += BLOCK_SIZE) {
+        part_cols[offset + j] = -1;
+    }
+}
+
+template<int BLOCK_SIZE, int ITEMS>
+static __global__ void top_k_split_merge(
+        const uint32_t * __restrict__ part_keys, const int * __restrict__ part_cols, int * __restrict__ dst, int ncand, int k) {
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    __shared__ int warp_sums[BLOCK_SIZE / warp_size];
+
+    const int64_t row = blockIdx.x;
+    const uint32_t * row_keys = part_keys + row * ncand;
+    const int *      row_cols = part_cols + row * ncand;
+
+    uint32_t key[ITEMS];
+    int      col[ITEMS];
+    bool     take[ITEMS];
+#pragma unroll
+    for (int i = 0; i < ITEMS; ++i) {
+        const int j = i * BLOCK_SIZE + threadIdx.x;
+        col[i]  = j < ncand ? row_cols[j] : -1;
+        take[i] = col[i] >= 0;
+        key[i]  = take[i] ? row_keys[j] : 0;
+    }
+
+    top_k_block_select<BLOCK_SIZE, ITEMS>(key, col, take, k);
+
+    int ntake = 0;
+#pragma unroll
+    for (int i = 0; i < ITEMS; ++i) {
+        ntake += take[i];
+    }
+    int pos = top_k_block_exclusive_sum(ntake, warp_sums);
+
+    int * row_dst = dst + row * k;
+#pragma unroll
+    for (int i = 0; i < ITEMS; ++i) {
+        if (take[i]) {
+            row_dst[pos++] = col[i];
+        }
+    }
+}
+
+static int top_k_split_nparts(int64_t ncols, int64_t k) {
+    constexpr int part_cols = TOP_K_SPLIT_BLOCK_SIZE * TOP_K_SPLIT_PART_ITEMS;
+    const int64_t nparts = (ncols + part_cols - 1) / part_cols;
+    const bool fits = nparts > 1 && k <= TOP_K_SPLIT_MAX_K && nparts * k <= TOP_K_SPLIT_BLOCK_SIZE * TOP_K_SPLIT_MERGE_ITEMS;
+    return fits ? (int) nparts : 0;
+}
+
+static void top_k_split_cuda(
+        ggml_cuda_pool & pool,
+        const float * src, int * dst, int ncols, int64_t nrows, int k, int nparts, cudaStream_t stream) {
+    const int ncand = nparts * k;
+    const int64_t chunk_nrows = ggml_cuda_chunk_nrows((size_t) ncand * (sizeof(uint32_t) + sizeof(int)), nrows);
+
+    ggml_cuda_pool_alloc<uint32_t> keys_alloc(pool, (size_t) chunk_nrows * ncand);
+    ggml_cuda_pool_alloc<int>      cols_alloc(pool, (size_t) chunk_nrows * ncand);
+
+    for (int64_t i = 0; i < nrows; i += chunk_nrows) {
+        const int iter_nrows = std::min(chunk_nrows, nrows - i);
+
+        top_k_split_part<TOP_K_SPLIT_BLOCK_SIZE, TOP_K_SPLIT_PART_ITEMS>
+            <<<dim3(iter_nrows, nparts), TOP_K_SPLIT_BLOCK_SIZE, 0, stream>>>(src, keys_alloc.get(), cols_alloc.get(), ncols, k);
+        top_k_split_merge<TOP_K_SPLIT_BLOCK_SIZE, TOP_K_SPLIT_MERGE_ITEMS>
+            <<<iter_nrows, TOP_K_SPLIT_BLOCK_SIZE, 0, stream>>>(keys_alloc.get(), cols_alloc.get(), dst, ncand, k);
+
+        src += (size_t) ncols * iter_nrows;
+        dst += (size_t) k     * iter_nrows;
+    }
+}
+
 static void top_k_argsort_cuda(
         ggml_cuda_pool & pool,
         const float * src, int * dst, int ncols, int64_t nrows, int k, bool use_cub, cudaStream_t stream) {
@@ -352,6 +566,12 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
             top_k_argsort_cuda(pool, src0_d, dst_d, ncols, nrows, k, false, stream);
             return;
         }
+    }
+
+    const int nparts = top_k_split_nparts(ncols, k);
+    if (nparts > 0) {
+        top_k_split_cuda(pool, src0_d, dst_d, ncols, nrows, k, nparts, stream);
+        return;
     }
 
     if (nrows > GGML_CUDA_TOP_K_NROWS_THRESHOLD) {
