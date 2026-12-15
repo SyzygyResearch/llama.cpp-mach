@@ -13408,12 +13408,12 @@ struct test_trellis_moe_epi : public test_trellis_mm {
     std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
 
     std::string vars() override {
-        return VARS_TO_STR9(m, n, n_exp, n_used, rot_in, rot_out, cfg, mode, conv);
+        return VARS_TO_STR10(m, n, n_exp, n_used, rot_in, rot_out, cfg, mode, conv, io);
     }
 
-    test_trellis_moe_epi(int mode, int64_t n_exp, int64_t n_used, int cfg, int conv = 0)
+    test_trellis_moe_epi(int mode, int64_t n_exp, int64_t n_used, int cfg, int conv = 0, bool with_io = true)
         : test_trellis_mm(mode == 0 ? 1152 : 2304, mode == 0 ? 2304 : 1152, mode == 0 ? 2 : 1, n_exp, n_used, 1, mode == 0,
-              mode == 0 ? 768 : 384, mode == 0 ? 384 : 768, cfg, 0, false, true),
+              mode == 0 ? 768 : 384, mode == 0 ? 384 : 768, cfg, 0, false, with_io),
           mode(mode), conv(conv) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
@@ -13504,9 +13504,9 @@ struct test_trellis_moe_chain : public test_trellis_moe_epi {
         return "TRELLIS_MOE_CHAIN";
     }
 
-    test_trellis_moe_chain(int64_t n_exp, int64_t n_used, int cfg)
-        : test_trellis_moe_epi(0, n_exp, n_used, cfg),
-          down(new test_trellis_mm(2304, 1152, 1, n_exp, n_used, 1, false, 384, 768, cfg, 0, false, true)) {}
+    test_trellis_moe_chain(int64_t n_exp, int64_t n_used, int cfg, bool with_io = true)
+        : test_trellis_moe_epi(0, n_exp, n_used, cfg, 0, with_io),
+          down(new test_trellis_mm(2304, 1152, 1, n_exp, n_used, 1, false, 384, 768, cfg, 0, false, with_io)) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * act = test_trellis_moe_epi::build_graph(ctx);
@@ -13557,6 +13557,27 @@ struct test_trellis_gate_in : public test_trellis_mm {
         x_in = ggml_mul(ctx, ggml_sigmoid(ctx, a), b);
         ggml_set_name(x_in, "x");
         return test_trellis_mm::build_graph(ctx);
+    }
+};
+
+// The folded attention gate, packed projection and short conv. Check both the
+// output and the updated history, including a case that keeps the dynamic taps.
+struct test_trellis_projection : public test_trellis_epi {
+    test_trellis_projection(int cfg, bool residual, int64_t heads = 0)
+        : test_trellis_epi(2304, 3072, 3072, 768, cfg, 2, 128, false, heads, residual) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "TRELLIS_GATE_IN";
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * sig = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, 1);
+        ggml_tensor * mul = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, 1);
+        ggml_set_name(sig, "sig");
+        ggml_set_name(mul, "mul");
+        x_in = ggml_mul(ctx, ggml_sigmoid(ctx, sig), mul);
+        return test_trellis_epi::build_graph(ctx);
     }
 };
 
@@ -14517,6 +14538,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
     test_cases.emplace_back(new test_depth_mix(2304, 4, 1, 1, true));
+    // One token with every small stack depth, including the fused norm.
+    test_cases.emplace_back(new test_depth_mix(2304, 2, 3, 1));
+    for (int64_t B : { 2, 3, 4 }) {
+        test_cases.emplace_back(new test_depth_mix(2304, B, 1, 1, false, 0, 0, 1));
+    }
     // the mix + rms_norm * weight fusion (register kernel), both graph forms, and B past the register kernel's 8 rows
     for (int tail : { 1, 2 }) {
         for (int64_t T : { 1, 3 }) {
@@ -14712,8 +14738,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // gate_up + situ + down with the same ids: down's input phase in the situ's blocks on CUDA
     for (int cfg : { -1, 3, 8 }) {
         test_cases.emplace_back(new test_trellis_moe_chain(18, 8, cfg));
+        // Majorana's routed projections have no per-channel input or output scales.
+        test_cases.emplace_back(new test_trellis_moe_chain(18, 8, cfg, false));
     }
     test_cases.emplace_back(new test_trellis_moe_chain(9, 4, -1));
+    // Hopper single-token dispatch. The last three-strip expert block has one padded strip.
+    test_cases.emplace_back(new test_trellis_mm(2288, 1152, 1, 18, 8, 1, false, 384, 16));
+    test_cases.emplace_back(new test_trellis_mm(2304, 3072, 1, 0, 1, 1, true, 3072, 768, 3));
+    test_cases.emplace_back(new test_trellis_projection(3, false));
+    test_cases.emplace_back(new test_trellis_projection(3, true));
+    test_cases.emplace_back(new test_trellis_projection(8, true));
+    test_cases.emplace_back(new test_trellis_projection(3, true, 18));
     for (int64_t n_tokens : { 1, 4 }) {
         for (int cfg : { -1, 3 }) {
             test_cases.emplace_back(new test_trellis_gate_in(n_tokens, cfg, n_tokens == 1));

@@ -3694,6 +3694,19 @@ static int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggm
             if (int n = ggml_cuda_try_fuse_trellis_moe(cuda_ctx, cgraph, i)) {
                 return n;
             }
+            // A folded attention gate feeds a single dense projection. Reuse
+            // the short-conv matcher and its checks on use counts and aliasing.
+            if (cuda_ctx->trellis_pro_dst == cgraph->nodes[i] &&
+                    ggml_cuda_info().devices[cuda_ctx->device].cc == GGML_CUDA_CC_HOPPER &&
+                    ggml_get_op_params_i32(cgraph->nodes[i], 3) == 768 &&
+                    cgraph->nodes[i]->ne[1] == 1 && cgraph->nodes[i]->ne[2] == 1) {
+                ggml_cuda_trellis_epi_match em = {};
+                if (ggml_cuda_match_trellis_epi(cuda_ctx, cgraph, i, em) && !em.kv && em.epi.K == 4 &&
+                        em.epi.kw == 1 && !em.epi.rlen && !em.epi.gate && !em.epi.dyn) {
+                    ggml_cuda_op_trellis_mm_epi(*cuda_ctx, cgraph->nodes[i], em.epi);
+                    return em.n;
+                }
+            }
             return ggml_cuda_try_group_trellis(cuda_ctx, cgraph, i);
         case GGML_OP_PAD:
             return ggml_cuda_try_fuse_rel_bias(cuda_ctx, cgraph, i);

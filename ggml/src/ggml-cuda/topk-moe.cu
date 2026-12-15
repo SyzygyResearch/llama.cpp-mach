@@ -143,6 +143,52 @@ static __device__ constexpr int calc_experts_per_thread(int n_experts, int warp_
     return n_experts / warp_size + 1;
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __CUDA_ARCH__ == GGML_CUDA_CC_HOPPER
+// The warp's unsigned reduction compares all 32 lanes at once. Map the biased
+// scores to ordered integer keys, folding signed zero before breaking ties by ID.
+// Keep each unbiased weight in the same lane for the subsequent normalization.
+static __device__ __forceinline__ void topk_moe_select8(const float * wt, const float * scores, bool with_norm,
+        int32_t * ids, float & output, float & wt_sum) {
+    constexpr unsigned mask = 0xffffffffu;
+    const int lane = threadIdx.x;
+    unsigned key[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float v = scores[i];
+        const unsigned bits = v == 0.0f ? 0u : __float_as_uint(v);
+        key[i] = bits ^ ((bits >> 31) ? 0xffffffffu : 0x80000000u);
+    }
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const unsigned best = __reduce_max_sync(mask, max(max(key[0], key[1]), max(key[2], key[3])));
+        int candidate = 128;
+        float value = 0.0f;
+#pragma unroll
+        for (int i = 3; i >= 0; --i) {
+            if (key[i] == best) {
+                candidate = lane + 32*i;
+                value = wt[i];
+            }
+        }
+        const int expert = __reduce_min_sync(mask, candidate);
+        const float selected = __shfl_sync(mask, value, expert & 31);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            if (lane + 32*i == expert) {
+                key[i] = 0x007fffffu; // key for -infinity
+            }
+        }
+        if (lane == k) {
+            ids[k] = expert;
+            output = selected;
+        }
+        if (with_norm && lane == (expert & 31)) {
+            wt_sum += selected;
+        }
+    }
+}
+#endif
+
 /*
     This kernel does the following:
     1. optionally softmax over the logits per token [n_experts, n_tokens]
@@ -264,7 +310,16 @@ __global__ void topk_moe_cuda(const float *         logits,
     }
 
     ggml_cuda_pdl_lc();
-    for (int k = 0; k < n_expert_used; k++) {
+    int first = 0;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __CUDA_ARCH__ == GGML_CUDA_CC_HOPPER
+    if constexpr (has_bias && n_experts == 128 && warp_size == 32) {
+        if (n_expert_used == 8) {
+            topk_moe_select8(wt, selection_wt, config.with_norm, ids, output_weights[0], wt_sum);
+            first = 8;
+        }
+    }
+#endif
+    for (int k = first; k < n_expert_used; k++) {
         float max_val    = wt[0];
         int   max_expert = threadIdx.x;
 

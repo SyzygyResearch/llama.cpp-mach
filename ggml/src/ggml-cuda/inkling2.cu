@@ -326,22 +326,23 @@ static __global__ void depth_mix_f32(
 
 // one block per (query, token) and one thread per float4 of the row: the query, the B stack rows and cur are loaded once and kept in registers (MAXB >= B, B <= 8, n <= 3072)
 // NORM (Q == 1) also applies the rms_norm * weight that follows the mix; dst is then [n, T] with row stride dst_s1
-template <int MAXB, bool NORM>
+template <int MAXB, bool NORM, int NWARPS = 0>
 static __global__ void __launch_bounds__(768) depth_mix_reg_f32(
         const float * stack, const float * cur, const float * query, const float * __restrict__ nw, float * dst,
-        const int n, const int B, const int Q, const int64_t stack_s1, const int64_t stack_s2, const int64_t cur_s1,
+        const int n, const int n_stack, const int Q, const int64_t stack_s1, const int64_t stack_s2, const int64_t cur_s1,
         const int64_t query_s1, const int64_t dst_s1, const bool norm_cur, const float eps, const float scale,
         const float out_eps) {
     ggml_cuda_pdl_lc();
 
+    const int B    = NWARPS ? MAXB : n_stack;
     const int q    = blockIdx.x;
     const int t    = blockIdx.y;
     const int tid  = threadIdx.x;
     const int lane = tid % WARP_SIZE;
     const int warp = tid / WARP_SIZE;
-    const int NW   = blockDim.x / WARP_SIZE;
+    const int NW   = NWARPS ? NWARPS : blockDim.x / WARP_SIZE;
     const int i    = tid*4;
-    const bool active = i < n;
+    const bool active = NWARPS != 0 || i < n;
 
     const float * qv = query + q*query_s1;
     const float * st = stack + t*stack_s2;
@@ -405,12 +406,28 @@ static __global__ void __launch_bounds__(768) depth_mix_reg_f32(
         }
     }
     __syncthreads();
+    if constexpr (NWARPS != 0) {
+        // At most six independent sums. One lane per sum reads the warp partials
+        // in the original order, then broadcasts the result within its warp.
+        float value = 0.0f;
+        if (lane < MAXB + 2) {
 #pragma unroll
-    for (int r = 0; r < MAXB + 2; ++r) {
-        if (r < B || r >= MAXB) {
-            acc[r] = 0.0f;
-            for (int w = 0; w < NW; ++w) {
-                acc[r] += s_acc[w][r];
+            for (int w = 0; w < NWARPS; ++w) {
+                value += s_acc[w][lane];
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < MAXB + 2; ++r) {
+            acc[r] = ggml_cuda_shfl(value, r);
+        }
+    } else {
+#pragma unroll
+        for (int r = 0; r < MAXB + 2; ++r) {
+            if (r < B || r >= MAXB) {
+                acc[r] = 0.0f;
+                for (int w = 0; w < NW; ++w) {
+                    acc[r] += s_acc[w][r];
+                }
             }
         }
     }
@@ -468,14 +485,15 @@ static __global__ void __launch_bounds__(768) depth_mix_reg_f32(
             ss += o[j]*o[j];
         }
         ss = warp_reduce_sum(ss);
-        __syncthreads();  // s_acc is reused
+        // Keep the norm partials separate so late readers of s_acc need no extra barrier.
+        __shared__ float norm_part[WARP_SIZE];
         if (lane == 0) {
-            s_acc[warp][0] = ss;
+            norm_part[warp] = ss;
         }
         __syncthreads();
         ss = 0.0f;
         for (int w = 0; w < NW; ++w) {
-            ss += s_acc[w][0];
+            ss += norm_part[w];
         }
         const float rn = rsqrtf(ss/n + out_eps);
         if (active) {
@@ -523,7 +541,17 @@ static void depth_mix_reg_launch(ggml_backend_cuda_context & ctx, const ggml_ten
                 (int64_t) (cur->nb[2]/sizeof(float)), (int64_t) (query->nb[1]/sizeof(float)), dst_s1,
                 norm_cur, eps, scale, out_eps);
     };
-    if (B <= 4) {
+    // Exactly 18 full warps cover a 2304-channel row. Specialize the number
+    // of rows so every partial read in the warp is initialized.
+    if (T == 1 && n == 2304 && WARP_SIZE == 32 && B >= 1 && B <= 4 &&
+            ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_HOPPER) {
+        switch (B) {
+            case 1: launch(depth_mix_reg_f32<1, NORM, 18>); break;
+            case 2: launch(depth_mix_reg_f32<2, NORM, 18>); break;
+            case 3: launch(depth_mix_reg_f32<3, NORM, 18>); break;
+            case 4: launch(depth_mix_reg_f32<4, NORM, 18>); break;
+        }
+    } else if (B <= 4) {
         launch(depth_mix_reg_f32<4, NORM>);
     } else {
         launch(depth_mix_reg_f32<8, NORM>);
