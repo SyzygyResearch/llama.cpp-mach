@@ -105,7 +105,7 @@ The multimodal variant pairs the same language GGUF with a projector file — ge
 ./build/bin/llama-server -hf SyzygyResearch/Majorana-1-GGUF -ngl 99 -fa on -c 32768 --jinja --temp 1.0
 ```
 
-- CUDA is tuned for Ampere, Hopper and Blackwell. Metal supports Apple silicon.
+- For NVIDIA GPUs, see the [Majorana-1 CUDA build and benchmarks](docs/majorana-cuda.md). Metal supports Apple silicon.
 - Vulkan decodes the packed weights on the GPU using 16-bit storage and 32-bit arithmetic. On an 8 GB card, start with `-c 4096 -fa auto`. Check `llama-server --list-devices` and the model buffer sizes in the startup log. Large expert tensors can use two storage buffer ranges. Tensors that exceed the device limits fall back to the CPU.
 - Speculative decoding works with Inkling-2-Mini's DSpark drafter: export it as in [docs/speculative.md](docs/speculative.md#dspark-draft-dspark), then add `-md Inkling-2-Mini-DSpark.gguf --spec-type draft-dspark --spec-draft-n-max 3`.
 - Sample at temperature 1.0. The chat template is stored in the GGUF.
