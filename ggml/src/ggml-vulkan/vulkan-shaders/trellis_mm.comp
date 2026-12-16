@@ -12,6 +12,10 @@ layout(binding = 4) readonly buffer Lut   { uint16_t lut[]; };
 layout(binding = 5) readonly buffer Gamma { uint16_t gamma[]; };
 layout(binding = 6) readonly buffer Rbs   { float rbs[]; };
 
+#ifdef TRELLIS_SPLIT_CODES
+layout(binding = 7) readonly buffer CodesHi { uint16_t codes_hi[]; };
+#endif
+
 #include "trellis_decode.glsl"
 
 shared float table[256];
@@ -23,10 +27,10 @@ const float e2m1[] = float[](0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0);
 float nvfp4_dot(uint base, uint row, uint b, uint x) {
     uint pos = row*n + 16u*b;
     uint scales = base + m*n/4u;
-    uint sc = (uint(codes[scales + pos/32u]) >> ((pos & 16u)/2u)) & 255u;
+    uint sc = (trellis_code(scales + pos/32u) >> ((pos & 16u)/2u)) & 255u;
     float dot = 0.0;
     for (uint j = 0u; j < 16u; j += 4u) {
-        uint word = uint(codes[base + (pos+j)/4u]);
+        uint word = trellis_code(base + (pos+j)/4u);
         for (uint k = 0u; k < 4u; ++k) {
             uint q = word >> (4u*k);
             float w = e2m1[q & 7u];

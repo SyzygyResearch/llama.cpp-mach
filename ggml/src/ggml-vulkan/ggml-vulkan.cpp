@@ -4448,6 +4448,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_trellis_in_f32, "trellis_in_f32", trellis_in_f32_len, trellis_in_f32_data, "main", 6, sizeof(vk_op_trellis_mm_push_constants), {1, 1, 1}, {trellis_max_rot}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_trellis_out_f32, "trellis_out_f32", trellis_out_f32_len, trellis_out_f32_data, "main", 7, sizeof(vk_op_trellis_mm_push_constants), {1, 1, 1}, {trellis_max_rot}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_trellis_mm_f32, "trellis_mm_f32", trellis_mm_f32_len, trellis_mm_f32_data, "main", 7, sizeof(vk_op_trellis_mm_push_constants), {1, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_trellis_mm_split_f32, "trellis_mm_split_f32", trellis_mm_split_f32_len, trellis_mm_split_f32_data, "main", 8, sizeof(vk_op_trellis_mm_push_constants), {1, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_trellis_get_rows_f32, "trellis_get_rows_f32", trellis_get_rows_f32_len, trellis_get_rows_f32_data, "main", 8, sizeof(vk_op_trellis_get_rows_push_constants), {1, 1, 1}, {trellis_max_rot}, 1);
 
     ggml_vk_create_pipeline(device, device->pipeline_mach1_embed_rows_f32, "mach1_embed_rows_f32", mach1_embed_rows_f32_len, mach1_embed_rows_f32_data, "main", 5, sizeof(vk_op_mach1_embed_push_constants), {1, 1, 1}, {}, 1);
@@ -12326,6 +12327,14 @@ static vk_subbuffer ggml_vk_mach1_scratch(ggml_backend_vk_context * ctx, vk_cont
 // Split large prompt batches instead of allocating space for every expert slot.
 static constexpr size_t trellis_scratch_limit = 64u * 1024 * 1024;
 
+// Large expert code streams can span two storage buffer descriptors.
+// Split on a device-aligned 16-bit word. Both views share the packed allocation.
+static uint64_t ggml_vk_trellis_code_range(const vk_device & device) {
+    const auto & limits = device->properties.limits;
+    const uint64_t align = std::max<uint64_t>(sizeof(uint16_t), limits.minStorageBufferOffsetAlignment);
+    return limits.maxStorageBufferRange / align * align;
+}
+
 static uint32_t ggml_vk_trellis_groups(uint32_t n, uint32_t rot) {
     return rot == 1 ? (n + 127)/128 : n/rot;
 }
@@ -12347,12 +12356,15 @@ static void ggml_vk_trellis_mm(ggml_backend_vk_context * ctx, vk_context& subctx
                                          (uint32_t) (trellis_scratch_limit/slot_size) });
     const uint32_t n_batch = (n_slots + batch - 1)/batch;
 
+    const vk_subbuffer codes = ggml_vk_tensor_subbuffer(ctx, dst->src[0]);
+    const bool split = codes.size > ctx->device->properties.limits.maxStorageBufferRange;
+    vk_pipeline & mm = split ? ctx->device->pipeline_trellis_mm_split_f32 : ctx->device->pipeline_trellis_mm_f32;
+
     ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_trellis_in_f32,  n_batch);
-    ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_trellis_mm_f32,  n_batch);
+    ggml_pipeline_request_descriptor_sets(ctx, mm, n_batch);
     ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_trellis_out_f32, n_batch);
 
     const vk_subbuffer scr   = ggml_vk_mach1_scratch(ctx, subctx, batch*slot_size);
-    const vk_subbuffer codes = ggml_vk_tensor_subbuffer(ctx, dst->src[0]);
     const vk_subbuffer desc  = ggml_vk_tensor_subbuffer(ctx, dst->src[1]);
     const vk_subbuffer gamma = ggml_vk_tensor_subbuffer(ctx, dst->src[2]);
     const vk_subbuffer signs = ggml_vk_tensor_subbuffer(ctx, dst->src[3]);
@@ -12386,9 +12398,18 @@ static void ggml_vk_trellis_mm(ggml_backend_vk_context * ctx, vk_context& subctx
         }, pc, { ggml_vk_trellis_groups(n, rot_in), n_part, slots });
         ggml_vk_sync_buffers(ctx, subctx);
 
-        ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_trellis_mm_f32, {
-            desc, id_buf, scr, codes, lut, gamma, rbs_buf,
-        }, pc, { m/16, n_part, slots });
+        if (split) {
+            const uint64_t cut = ggml_vk_trellis_code_range(ctx->device);
+            const vk_subbuffer lo = { codes.buffer, codes.offset,       cut };
+            const vk_subbuffer hi = { codes.buffer, codes.offset + cut, codes.size - cut };
+            ggml_vk_dispatch_pipeline(ctx, subctx, mm, {
+                desc, id_buf, scr, lo, lut, gamma, rbs_buf, hi,
+            }, pc, { m/16, n_part, slots });
+        } else {
+            ggml_vk_dispatch_pipeline(ctx, subctx, mm, {
+                desc, id_buf, scr, codes, lut, gamma, rbs_buf,
+            }, pc, { m/16, n_part, slots });
+        }
         ggml_vk_sync_buffers(ctx, subctx);
 
         pc.rot = rot_out;
@@ -18567,7 +18588,11 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
     const bool non_compute = ggml_op_is_empty(op->op);
     for (int i = 0; i < GGML_MAX_SRC; i++) {
         if (op->src[i] && !non_compute && !tensor_size_supported(ggml_nbytes(op->src[i]))) {
-            return false;
+            // TRELLIS_MM can bind its code stream in two ranges. The allocation
+            // must still fit in one buffer. Check both ranges below.
+            if (i != 0 || op->op != GGML_OP_TRELLIS_MM || ggml_nbytes(op->src[i]) > device->max_buffer_size) {
+                return false;
+            }
         }
     }
     if (!non_compute && !tensor_size_supported(ggml_nbytes(op))) {
@@ -19108,9 +19133,11 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
         case GGML_OP_TRELLIS_GET_ROWS:
             {
                 const auto & limits = device->properties.limits;
+                const uint64_t code_limit = limits.maxStorageBufferRange +
+                    (op->op == GGML_OP_TRELLIS_MM ? ggml_vk_trellis_code_range(device) : 0);
                 // The model loader probes each packed weight alone before building the graph.
                 if (!op->src[1]) {
-                    return ggml_nbytes(op->src[0]) <= limits.maxStorageBufferRange;
+                    return ggml_nbytes(op->src[0]) <= code_limit;
                 }
                 if (ggml_nbytes(op) > limits.maxStorageBufferRange) {
                     return false;
@@ -19122,7 +19149,8 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                     }
                     const bool strided = i == 6 || i == 7;
                     const size_t offset = src->view_offs % limits.minStorageBufferOffsetAlignment;
-                    if ((!strided && offset != 0) || ggml_nbytes(src) + offset > limits.maxStorageBufferRange) {
+                    const uint64_t range = i == 0 ? code_limit : limits.maxStorageBufferRange;
+                    if ((!strided && offset != 0) || ggml_nbytes(src) + offset > range) {
                         return false;
                     }
                 }

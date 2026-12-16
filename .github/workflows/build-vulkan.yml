@@ -115,6 +115,8 @@ jobs:
           # Exercise each packed op separately so an unsupported op fails the test.
           ./bin/test-backend-ops test -b Vulkan0 -o TRELLIS_GET_ROWS
           ./bin/test-backend-ops test -b Vulkan0 -o TRELLIS_MM -p 'm=64,n=96|m=80,n=96|m=96,n=192|m=320,n=6144'
+          # The packed codes for 128 experts exceed llvmpipe's 128 MiB descriptor range.
+          ./bin/test-backend-ops test -b Vulkan0 -o TRELLIS_MM -p 'n_exp=128,n_used=8,n_tokens=8'
           # TODO: too slow on llvmpipe
           ctest -L main -E "test-llama-context" --verbose --timeout 900
 

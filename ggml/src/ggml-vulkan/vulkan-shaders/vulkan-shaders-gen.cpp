@@ -1164,6 +1164,7 @@ void process_shaders() {
     string_to_spv("trellis_in_f32", "trellis_rotate.comp", {});
     string_to_spv("trellis_out_f32", "trellis_rotate.comp", {{"TRELLIS_OUT", "1"}});
     string_to_spv("trellis_mm_f32", "trellis_mm.comp", {});
+    string_to_spv("trellis_mm_split_f32", "trellis_mm.comp", {{"TRELLIS_SPLIT_CODES", "1"}});
     string_to_spv("trellis_get_rows_f32", "trellis_get_rows.comp", {});
 
     string_to_spv("mach1_embed_rows_f32", "mach1_embed_rows.comp", {});
