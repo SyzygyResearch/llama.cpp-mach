@@ -3697,7 +3697,7 @@ static int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggm
             // A folded attention gate feeds a single dense projection. Reuse
             // the short-conv matcher and its checks on use counts and aliasing.
             if (cuda_ctx->trellis_pro_dst == cgraph->nodes[i] &&
-                    ggml_cuda_info().devices[cuda_ctx->device].cc == GGML_CUDA_CC_HOPPER &&
+                    ggml_cuda_inkling_fast_path(ggml_cuda_info().devices[cuda_ctx->device].cc) &&
                     ggml_get_op_params_i32(cgraph->nodes[i], 3) == 768 &&
                     cgraph->nodes[i]->ne[1] == 1 && cgraph->nodes[i]->ne[2] == 1) {
                 ggml_cuda_trellis_epi_match em = {};

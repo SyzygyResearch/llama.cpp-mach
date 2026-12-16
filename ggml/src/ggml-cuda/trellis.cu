@@ -282,6 +282,35 @@ static __device__ __forceinline__ void trellis_epi_store(const ggml_cuda_trellis
     }
 }
 
+// The one-warp reduction in l2_clip_f32 and rms_norm_f32. For longer
+// rows, each lane first sums its squares in increasing column order.
+template <int WIDTH = 0>
+static __device__ __forceinline__ float trellis_epi_norm(const ggml_cuda_trellis_epi & e, const float * sv,
+        const int cc, const float v, const float fc) {
+    const int rlen = WIDTH ? WIDTH : e.rlen;
+    float sum = 0.0f;
+    if (rlen <= WARP_SIZE) {
+        sum += v*v;
+    } else {
+        const float * row = sv + (cc/rlen)*rlen + threadIdx.x % WARP_SIZE;
+        for (int col = 0; col < rlen; col += WARP_SIZE) {
+            sum += row[col]*row[col];
+        }
+    }
+#pragma unroll
+    for (int offset = WARP_SIZE/2; offset > 0; offset >>= 1) {
+        if (offset < rlen) {
+            sum += __shfl_xor_sync(0xffffffffu, sum, offset, WARP_SIZE);
+        }
+    }
+    if (e.rop == GGML_CUDA_TRELLIS_EPI_L2_CLIP) {
+        const float s = rsqrtf(fmaxf(sum, e.eps*e.eps));
+        const float y = e.rscale*(s*v) + e.rbias;
+        return e.f ? y*fc : y;
+    }
+    return rsqrtf(sum/rlen + e.eps)*v;
+}
+
 // the dense epilogue: value i of thread t is channel j0 + i*T + t, so a row of rlen channels (T % rlen == 0) is value i of rlen consecutive threads, summed by shuffles in the order of l2_clip_f32's one-warp rows
 // With one value per thread the elementwise step consumes it directly from a register.
 // Stage the operands and wait for all reads of src before storing a possibly aliased output.
@@ -316,35 +345,10 @@ static __device__ __forceinline__ void trellis_epi_apply(const ggml_cuda_trellis
         __syncthreads();
     }
 
-    const bool l2 = e.rop == GGML_CUDA_TRELLIS_EPI_L2_CLIP;
 #pragma unroll 1
     for (int i = 0; i < R; ++i) {
-        const int   cc = i*T + t;
-        const float vi = sv[cc];
-        float tmp = 0.0f;
-        if (rlen <= WARP_SIZE) {
-            tmp += vi*vi;
-        } else {
-            const float * row = sv + i*T + (t/rlen)*rlen + t % WARP_SIZE;
-            for (int col = 0; col < rlen; col += WARP_SIZE) {
-                const float xi = row[col];
-                tmp += xi*xi;
-            }
-        }
-#pragma unroll
-        for (int offset = WARP_SIZE/2; offset > 0; offset >>= 1) {
-            if (offset < rlen) {
-                tmp += __shfl_xor_sync(0xFFFFFFFF, tmp, offset, WARP_SIZE);
-            }
-        }
-        if (l2) {
-            const float s  = rsqrtf(fmaxf(tmp, e.eps*e.eps));
-            const float yi = e.rscale*(s*vi) + e.rbias;
-            trellis_epi_store(e, j0 + cc, e.f ? yi*fc : yi, kv_row);
-        } else {
-            const float s = rsqrtf(tmp/rlen + e.eps);
-            trellis_epi_store(e, j0 + cc, s*vi, kv_row);
-        }
+        const int cc = i*T + t;
+        trellis_epi_store(e, j0 + cc, trellis_epi_norm(e, sv, cc, sv[cc], fc), kv_row);
     }
 }
 
@@ -499,7 +503,8 @@ static __device__ __forceinline__ void trellis_rot_block(const unsigned int bx, 
         lo = trellis_epi_ops_layout(epi, L);
     }
 
-    // PDL: weights are read before the wait unless the expert comes from ids the previous kernel may have written (input phase); the output phase follows the matmul, which waited for everything before it
+    // Input rotations wait for routed IDs. Output rotations use IDs that
+    // are already available when the matmul signals the next launch.
     const bool early = OUT || ids == nullptr;
     if (!STAGED && !early) {
         ggml_cuda_pdl_sync();
@@ -534,7 +539,7 @@ static __device__ __forceinline__ void trellis_rot_block(const unsigned int bx, 
     int z = 0;
     // Short input rotations have only a few warps. Keep signs in registers
     // across the dependency wait and fold them into the activation on arrival.
-#if __CUDA_ARCH__ == GGML_CUDA_CC_HOPPER
+#if __CUDA_ARCH__ == GGML_CUDA_CC_AMPERE || __CUDA_ARCH__ == GGML_CUDA_CC_HOPPER
     constexpr bool preload = RADIX == 12 && Q == 1 && !OUT;
 #else
     constexpr bool preload = false;
@@ -742,35 +747,23 @@ static __global__ void __launch_bounds__(G == 1 ? TRELLIS_ROT_THREADS : 512) tre
 
 // the output phase of value slot i of a rotation block of L = R*T channels from j0, by T threads: channels j0 + i*T + t (dense, one part, slot = token), bit for bit trellis_rot_block's numbers
 // each of the R blocks redoes the in-register part of the rotation for its own value (R loads per thread), then the stages across threads, the scales and the epilogue of its T channels
-template <int RADIX, int Q, bool EPI>
-static __device__ __forceinline__ void trellis_rot_out_slot(const unsigned int bx, const unsigned int i, const unsigned int slot,
-        const int T, const float * src, float * dst, const int32_t * __restrict__ desc, const uint8_t * __restrict__ signs,
-        const float * __restrict__ scale, const float * __restrict__ io, const int io_off, const int len, const int L,
-        const int n_split, const int sign_off, const int64_t split_s, const ggml_cuda_trellis_epi & epi) {
+template <int RADIX, int Q>
+static __device__ __forceinline__ float trellis_rot_out_slot(const trellis_group_out_op & op,
+        const unsigned int bx, const unsigned int i, const unsigned int slot, const int n_split) {
     extern __shared__ float smem_all[];
     constexpr int R = RADIX*Q;
     const int t  = threadIdx.x;
-    const int j0 = bx*L;
+    const int T  = op.T;
+    const int j0 = bx*op.L;
     const int js = j0 + i*T;
-    // the stages across warps and the epilogue's values (T floats), then the epilogue's staged operands
     float * smem = smem_all;
-    float * ops  = smem_all + (T > WARP_SIZE || EPI ? T : 0);
-    trellis_epi_ops lo = {};
-    if constexpr (EPI) {
-        lo = trellis_epi_ops_layout(epi, T);
-    }
 
-    // the weights (signs, scales) before waiting for the matmul
-    const float   * s    = src + (int64_t) slot*len + j0;
-    const bool      nv   = desc[0] == GGML_TRELLIS_KIND_NVFP4;
-    const float     sc   = scale[0];
-    const float     sio  = io ? io[io_off + js + t] : 0.0f;
-    const float     fac  = io ? sc*sio*trellis_sign(signs + sign_off, js + t) : sc*trellis_sign(signs + sign_off, js + t);
-    // The preceding matmul writes only the split sums. Stage the independent
-    // convolution and normalization operands while those sums are in flight.
-    if constexpr (EPI) {
-        trellis_epi_stage(epi, ops, lo, js, T, T);
-    }
+    // Read the scales and signs before waiting for the matmul's split sums.
+    const float * s = op.z + (int64_t) slot*op.len + j0;
+    const bool   nv = op.desc[0] == GGML_TRELLIS_KIND_NVFP4;
+    const float  sc = op.scale[0];
+    const float sio = op.io ? op.io[op.io_off + js + t] : 1.0f;
+    const float fac = (op.io ? sc*sio : sc)*trellis_sign(op.signs + op.sign_off, js + t);
     ggml_cuda_pdl_sync();
     ggml_cuda_pdl_lc();
 
@@ -788,7 +781,7 @@ static __device__ __forceinline__ void trellis_rot_out_slot(const unsigned int b
         float w[4][R];
 #pragma unroll
         for (int kk = 0; kk < 4; ++kk) {
-            const float * sk = s + (k0 + kk)*split_s;
+            const float * sk = s + (k0 + kk)*op.split_s;
 #pragma unroll
             for (int k = 0; k < R; ++k) {
                 w[kk][k] = k < n_v && k0 + kk < n_split ? sk[(i0 + k)*T + t] : 0.0f;
@@ -802,9 +795,8 @@ static __device__ __forceinline__ void trellis_rot_out_slot(const unsigned int b
         }
     }
 
-    float y[1];
     if (nv) {
-        y[0] = io ? v[0]*sc*sio : v[0]*sc;
+        return op.io ? v[0]*sc*sio : v[0]*sc;
     } else {
         // radix row i/Q of every q < Q, then the Q stages, then value i % Q, as in trellis_rot_block; the row is picked with constant indices so the tables stay out of local memory
         float u[Q];
@@ -860,18 +852,12 @@ static __device__ __forceinline__ void trellis_rot_out_slot(const unsigned int b
             x = t & h ? o - x : x + o;
             __syncthreads();
         }
-        y[0] = x*rsqrtf((float) L)*fac;
-    }
-    if constexpr (EPI) {
-        trellis_epi_apply(epi, y, js, T, t, smem, ops, lo);
-    } else {
-        dst[(int64_t) slot*len + js + t] = y[0];
+        return x*rsqrtf((float) op.L)*fac;
     }
 }
 
 // the output phases of a group (ggml_cuda_op_trellis_mm_group): member o owns the next op[o].blocks blocks, R per rotation block (trellis_rot_out_slot), slot after slot
 // the CUDA block has the threads of the member with the most; the extra threads of a member with fewer exit at once
-template <int FIX_SPLIT>
 static __global__ void __launch_bounds__(TRELLIS_ROT_THREADS) trellis_rot_out_slot_group_kernel(const trellis_group_out_args grp) {
     unsigned int b = blockIdx.x;
     const trellis_group_out_op & op = grp.op[trellis_group_member(grp, b)];
@@ -883,23 +869,18 @@ static __global__ void __launch_bounds__(TRELLIS_ROT_THREADS) trellis_rot_out_sl
     const unsigned int bx  = b % nbx;
     const unsigned int i   = b / nbx % R;
     const unsigned int sl  = b / nbx / R;
-#define TRELLIS_ROT_OUT_SLOT(RADIX, Q) \
-    if (op.epi_on) { \
-        trellis_rot_out_slot<RADIX, Q, true>(bx, i, sl, op.T, op.z, op.dst, op.desc, op.signs, op.scale, op.io, op.io_off, \
-            op.len, op.L, FIX_SPLIT ? FIX_SPLIT : op.n_split, op.sign_off, op.split_s, op.epi); \
-    } else { \
-        trellis_rot_out_slot<RADIX, Q, false>(bx, i, sl, op.T, op.z, op.dst, op.desc, op.signs, op.scale, op.io, op.io_off, \
-            op.len, op.L, FIX_SPLIT ? FIX_SPLIT : op.n_split, op.sign_off, op.split_s, op.epi); \
+    extern __shared__ float smem_all[];
+    float * ops = op.epi_on ? smem_all + op.T : nullptr;
+    const int js = bx*op.L + i*op.T;
+    trellis_epi_ops lo = {};
+    if (op.epi_on) {
+        lo = trellis_epi_ops_layout(op.epi, op.T);
+        trellis_epi_stage(op.epi, ops, lo, js, op.T, op.T);
     }
-    if constexpr (FIX_SPLIT != 0) {
-        switch (op.variant) {
-            case 1201: TRELLIS_ROT_OUT_SLOT(12, 1); break;
-            case  101: TRELLIS_ROT_OUT_SLOT(1, 1);  break;
-            case  102: TRELLIS_ROT_OUT_SLOT(1, 2);  break;
-            case  104: TRELLIS_ROT_OUT_SLOT(1, 4);  break;
-            default: break;
-        }
-    } else switch (op.variant) {
+
+    float y[1];
+#define TRELLIS_ROT_OUT_SLOT(RADIX, Q) y[0] = trellis_rot_out_slot<RADIX, Q>(op, bx, i, sl, op.n_split)
+    switch (op.variant) {
         case 1201: TRELLIS_ROT_OUT_SLOT(12, 1);  break;
         case 1202: TRELLIS_ROT_OUT_SLOT(12, 2);  break;
         case 2001: TRELLIS_ROT_OUT_SLOT(20, 1);  break;
@@ -908,9 +889,14 @@ static __global__ void __launch_bounds__(TRELLIS_ROT_THREADS) trellis_rot_out_sl
         case  104: TRELLIS_ROT_OUT_SLOT(1, 4);   break;
         case  108: TRELLIS_ROT_OUT_SLOT(1, 8);   break;
         case  116: TRELLIS_ROT_OUT_SLOT(1, 16);  break;
-        default: break;
+        default: return;
     }
 #undef TRELLIS_ROT_OUT_SLOT
+    if (op.epi_on) {
+        trellis_epi_apply(op.epi, y, js, op.T, threadIdx.x, smem_all, ops, lo);
+    } else {
+        op.dst[(int64_t) sl*op.len + js + threadIdx.x] = y[0];
+    }
 }
 
 // the same phases without a rotation: signs, scales and the sum over splits only
@@ -988,20 +974,81 @@ struct trellis_conv4 {
         res = e.res ? e.res[c] : 0.0f;
     }
 
-    __device__ __forceinline__ void store(const ggml_cuda_trellis_epi & e, int c, float x3) const {
+    __device__ __forceinline__ float apply(const ggml_cuda_trellis_epi & e, int c, float x3) const {
         float y = 0.0f;
         y += x0*w0;
         y += x1*w1;
         y += x2*w2;
         y += x3*w3;
         const float o = e.cscale*__fadd_rn(x3, y) + e.cbias;
-        e.out[c] = e.res ? __fadd_rn(res, o) : o;
         float * state = e.state + c*e.state_ch_s;
         state[0] = x1;
         state[1] = x2;
         state[2] = x3;
+        return e.res ? __fadd_rn(res, o) : o;
+    }
+
+    __device__ __forceinline__ void store(const ggml_cuda_trellis_epi & e, int c, float x3) const {
+        e.out[c] = apply(e, c, x3);
     }
 };
+
+// One block per projected row. For the common single-token projections
+// the four convolution taps and normalization operands fit in registers.
+// Only the butterfly and a 128-channel norm need to cross warp boundaries.
+template <int SPLIT>
+static __global__ void __launch_bounds__(TRELLIS_ROT_THREADS) trellis_group_rows(const trellis_group_out_args grp) {
+    extern __shared__ float smem_all[];
+    unsigned int b = blockIdx.x;
+    const trellis_group_out_op & op = grp.op[trellis_group_member(grp, b)];
+    const int t = threadIdx.x;
+    if (t >= op.T) {
+        return;
+    }
+
+    const int c = (int) b*op.T + t;
+    const ggml_cuda_trellis_epi & e = op.epi;
+    trellis_conv4 conv;
+    if (e.K) {
+        conv.load(e, c);
+    }
+    const float   rw  = e.rlen && e.rw ? e.rw[c % e.rw_n] : 1.0f;
+    const float   fc  = e.f ? *e.f : 1.0f;
+    const int64_t row = trellis_epi_kv_row(e);
+
+    float v;
+#define TRELLIS_ROW(RADIX, Q) \
+    v = trellis_rot_out_slot<RADIX, Q>(op, b/(RADIX*Q), b%(RADIX*Q), 0, SPLIT)
+    switch (op.variant) {
+        case 1201: TRELLIS_ROW(12, 1); break;
+        case  101: TRELLIS_ROW(1, 1);  break;
+        case  102: TRELLIS_ROW(1, 2);  break;
+        case  104: TRELLIS_ROW(1, 4);  break;
+        default: return;
+    }
+#undef TRELLIS_ROW
+    if (!op.epi_on) {
+        op.dst[c] = v;
+        return;
+    }
+
+    // Finish all reads of potentially aliased operands before updating state.
+    __syncthreads();
+    if (e.K) {
+        v = conv.apply(e, c, v);
+    }
+    if (e.rlen) {
+        v = e.rw ? v*rw : v;
+        if (e.rlen == 128) {
+            smem_all[t] = v;
+            __syncthreads();
+            v = trellis_epi_norm<128>(e, smem_all, t, v, fc);
+        } else {
+            v = trellis_epi_norm<16>(e, smem_all, t, v, fc);
+        }
+    }
+    trellis_epi_store(e, c, v, row);
+}
 
 // One block combines the same two 64-channel rows from each of eight
 // selected experts. Keep the weighted sum in router order. The epilogue owns
@@ -1103,14 +1150,25 @@ static __global__ void trellis_combine8_kernel(
     }
 }
 
-// One-token input rotations. Split the radix-12 rows over 12 groups of
-// 64 threads for the expert inputs, or 4 groups of 256 for the gated
-// projection. Each group owns complete warps throughout the transform.
-template <bool GATED>
+// One-token input rotations. Use twelve groups of 64 threads for expert
+// inputs and grouped dense projections, or four groups of 256 threads
+// for the gated projection. Each group owns complete warps.
+template <bool GATED, bool GRP = false>
 static __global__ void trellis_rotate_in_kernel(
         const float * src, float * dst, const int32_t * ids, int64_t ids_s0,
         const int32_t * desc, const uint8_t * signs, int64_t signs_s1, const float * io, int64_t io_s1,
-        int len, const float * sig, const float * mul) {
+        int len, const float * sig, const float * mul, const trellis_group_in_t<GRP> grp) {
+    if constexpr (GRP) {
+        // The grouped matmul can prefetch its packed weights while the
+        // activation arrives. Its first read of the rotation still waits.
+        ggml_cuda_pdl_lc();
+        const trellis_group_in_op & op = grp.op[blockIdx.y];
+        src   = op.x;
+        dst   = op.xr;
+        desc  = op.desc;
+        signs = op.signs;
+        io    = op.io;
+    }
     constexpr int T = GATED ? 256 : 64;
     constexpr int R = GATED ? 3 : 1;
     constexpr int L = 12*T;
@@ -1121,12 +1179,12 @@ static __global__ void trellis_rotate_in_kernel(
 
     // The router produces the expert IDs. The dense projection can start
     // loading signs and scales before its incoming attention result is ready.
-    if constexpr (!GATED) {
+    if constexpr (!GATED && !GRP) {
         ggml_cuda_pdl_sync();
         ggml_cuda_pdl_lc();
     }
-    const int e  = GATED ? 0 : ids[slot*ids_s0];
-    const int im = GATED ? 0 : 2*e + blockIdx.y;
+    const int e  = (GATED || GRP) ? 0 : ids[slot*ids_s0];
+    const int im = (GATED || GRP) ? 0 : 2*e + blockIdx.y;
     const bool nv = desc[im*GGML_TRELLIS_DESC] == GGML_TRELLIS_KIND_NVFP4;
     const uint8_t * sg = signs + im*signs_s1;
     float sc[R], sign[R];
@@ -1138,23 +1196,40 @@ static __global__ void trellis_rotate_in_kernel(
         sign[i] = trellis_sign(sg, c);
         hr[i]   = trellis_h12[row + i];
     }
-    if constexpr (GATED) {
+    if constexpr (GATED || GRP) {
         ggml_cuda_pdl_sync();
-        ggml_cuda_pdl_lc();
+        if constexpr (GATED) {
+            ggml_cuda_pdl_lc();
+        }
     }
 
+    // Match the reference rotation's contraction of input scales. The
+    // SM100 gated path rounds all products. Grouped SM100 inputs round
+    // the first eleven and fuse the last one into the radix sum.
+#if __CUDA_ARCH__ == GGML_CUDA_CC_BLACKWELL_SM100
+    constexpr bool fused_scale = false;
+#else
+    constexpr bool fused_scale = GATED;
+#endif
     __shared__ float tile[12][T];
-    __shared__ float coeff[GATED ? 12 : 1][T];
-    float * out = dst + (int64_t) (GATED ? 0 : 2*slot + blockIdx.y)*len;
+    [[maybe_unused]] __shared__ float coeff[fused_scale ? 12 : 1][T];
+    float * out = dst + (int64_t) ((GATED || GRP) ? 0 : 2*slot + blockIdx.y)*len;
 #pragma unroll
     for (int i = 0; i < R; ++i) {
         const int c = j0 + (row + i)*T + t;
         const float x = GATED ? (1.0f/(1.0f + expf(-sig[c])))*mul[c] : src[c];
         if (nv) {
             out[c] = x*sc[i];
-        } else if constexpr (GATED) {
+        } else if constexpr (fused_scale) {
             tile[row + i][t]  = x;
             coeff[row + i][t] = sc[i]*sign[i];
+        } else if constexpr (GRP) {
+            if (row == 11) {
+                tile[row][t] = x;
+                coeff[0][t] = sc[i]*sign[i];
+            } else {
+                tile[row][t] = __fmul_rn(x, sc[i]*sign[i]);
+            }
         } else {
             tile[row + i][t] = x*(sc[i]*sign[i]);
         }
@@ -1164,8 +1239,7 @@ static __global__ void trellis_rotate_in_kernel(
     }
     __syncthreads();
 
-    // Preserve the gated path's fused scale-and-add and the expert path's
-    // rounded scaled inputs. Both accumulate the radix-12 rows in order.
+    // Accumulate the radix-12 rows in the same order as trellis_rot_block.
     float v[R] = {};
 #pragma unroll
     for (int k = 0; k < 12; ++k) {
@@ -1173,8 +1247,10 @@ static __global__ void trellis_rotate_in_kernel(
 #pragma unroll
         for (int i = 0; i < R; ++i) {
             const float a = (hr[i] >> k) & 1u ? x : -x;
-            if constexpr (GATED) {
+            if constexpr (fused_scale) {
                 v[i] = __fmaf_rn(a, coeff[k][t], v[i]);
+            } else if constexpr (GRP) {
+                v[i] = k == 11 ? __fmaf_rn(a, coeff[0][t], v[i]) : __fadd_rn(v[i], a);
             } else {
                 v[i] += a;
             }
@@ -1337,7 +1413,7 @@ static void trellis_rot_launch(cudaStream_t stream, const int rot, const int len
             const int  G    = situ ? n_part : n_used;
             GGML_ASSERT(radix == 12 && Q == 1 && T % WARP_SIZE == 0 && G*T <= 512 && (situ || n_slot % G == 0));
             if (!situ && G == 8 && n_slot == 8 && n_split == 1 && rot == 768 && e.K == 4 && !e.dyn &&
-                    ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_HOPPER) {
+                    ggml_cuda_inkling_fast_path(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
                 ggml_cuda_kernel_launch(trellis_combine8_kernel, {dim3(len/768, 6), dim3(8*64), 0, stream},
                     src, ids, desc, signs, scale, io, io_s1, io_off, len, ids_s0, signs_s1, sign_off, e);
                 return;
@@ -1351,7 +1427,7 @@ static void trellis_rot_launch(cudaStream_t stream, const int rot, const int len
             // With per-channel scales use the general path so its multiply-add rounding is preserved.
             if (situ && G == 2 && n_slot == 8 && n_used == 8 && n_split == 1 && rot == 384 &&
                     ids && e.nx_xr && !io && !e.nx_io &&
-                    ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_HOPPER) {
+                    ggml_cuda_inkling_fast_path(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
                 ggml_cuda_kernel_launch(trellis_gate_up_kernel, {grid_g, dim3(768), 0, stream},
                     src, ids, desc, signs, scale, len, ids_s0, signs_s1, sign_off, e, rot);
                 return;
@@ -1375,16 +1451,16 @@ static void trellis_rot_launch(cudaStream_t stream, const int rot, const int len
         }
     };
     if constexpr (!OUT) {
-        if (ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_HOPPER &&
+        if (ggml_cuda_inkling_fast_path(ggml_cuda_info().devices[ggml_cuda_get_device()].cc) &&
                 n_slot == n_used && n_x == 1 && sign_off == 0 && io_off == 0) {
             if (ids && !epi && n_used == 8 && n_part == 2 && rot == 768) {
                 ggml_cuda_kernel_launch(trellis_rotate_in_kernel<false>, {grid, dim3(768), 0, stream},
-                    src, dst, ids, ids_s0, desc, signs, signs_s1, io, io_s1, len, e.in_sig, e.in_mul);
+                    src, dst, ids, ids_s0, desc, signs, signs_s1, io, io_s1, len, e.in_sig, e.in_mul, trellis_no_group{});
                 return;
             }
             if (!ids && e.in_sig && !e.stage_ids && n_used == 1 && n_part == 1 && rot == 3072) {
                 ggml_cuda_kernel_launch(trellis_rotate_in_kernel<true>, {grid, dim3(1024), 0, stream},
-                    src, dst, ids, ids_s0, desc, signs, signs_s1, io, io_s1, len, e.in_sig, e.in_mul);
+                    src, dst, ids, ids_s0, desc, signs, signs_s1, io, io_s1, len, e.in_sig, e.in_mul, trellis_no_group{});
                 return;
             }
         }
@@ -1538,6 +1614,31 @@ static __device__ __forceinline__ void trellis_row(
         const int64_t   o  = (int64_t) (a*16 + i)*n + b*16;
         f = trellis_e4m3(__ldg(fq + (int64_t) m*n/2 + o/16));
         const uint8_t * q = fq + o/2;
+#if __CUDA_ARCH__ == GGML_CUDA_CC_AMPERE || __CUDA_ARCH__ == GGML_CUDA_CC_HOPPER || __CUDA_ARCH__ == GGML_CUDA_CC_BLACKWELL_SM100
+        // All E2M1 values have a zero low byte in half precision. The three
+        // magnitude bits select the high byte and the fourth supplies its sign.
+        // Four selectors fit in a uint16_t. Load all four words together on
+        // aligned rows. A trellis code stream guarantees uint16_t alignment.
+        uint2 words;
+        if ((uintptr_t) q % sizeof(uint2) == 0) {
+            words = __ldg((const uint2 *) q);
+        } else {
+            const uint16_t * w = (const uint16_t *) q;
+            words.x = (uint32_t) __ldg(w + 0) | ((uint32_t) __ldg(w + 1) << 16);
+            words.y = (uint32_t) __ldg(w + 2) | ((uint32_t) __ldg(w + 3) << 16);
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t code = (j < 2 ? words.x : words.y) >> (16*(j % 2));
+            const uint32_t mag  = __byte_perm(0x3e3c3800u, 0x46444240u, code);
+            const uint32_t sign = __byte_perm(0, 0x80808080u, code >> 1);
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const uint16_t bits = ((mag | sign) >> (8*k)) << 8;
+                wv[4*j + k] = __half2float(__ushort_as_half(bits));
+            }
+        }
+#else
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             const uint32_t by = __ldg(q + j);
@@ -1549,6 +1650,7 @@ static __device__ __forceinline__ void trellis_row(
                 wv[2*j + h] = nib & 8 ? -v : v;
             }
         }
+#endif
         return;
     }
     constexpr int V  = KIND == GGML_TRELLIS_KIND_HASH ? 1 : 4;
@@ -1581,6 +1683,14 @@ static __device__ __forceinline__ void trellis_row(
     }
 }
 
+// A 128-byte VHASH row lets two full expert tiles reside on one SM80.
+// On SM90 and newer a padded 256-byte row makes the address a single PRMT.
+#if __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER
+static constexpr bool TRELLIS_MMT_PAD_VHASH = true;
+#else
+static constexpr bool TRELLIS_MMT_PAD_VHASH = false;
+#endif
+
 // the 16 weights of row i of a tile from the row's three 32-bit code words w (the stream is 16-bit words, most significant bit first, and wraps around the tile), without the tile scale
 template <int KIND, int BITS, bool WIDE = false>
 static __device__ __forceinline__ void trellis_row_decode(const trellis_mat & M, const half * tabr, const int i, const uint32_t * w, float * wv) {
@@ -1602,19 +1712,22 @@ static __device__ __forceinline__ void trellis_row_decode(const trellis_mat & M,
         const uint32_t st = r <= 16 ? (u[k] >> (16 - r)) & 0xFFFF : __funnelshift_l(u[k + 1], u[k], r) >> 16;
         if constexpr (WIDE) {
             // Same lane-private layout as the lean decoder. Float entries occupy distinct banks.
-            // For VHASH a 256-byte row makes each address a single byte permutation.
             const int lane = threadIdx.x % WARP_SIZE;
             if constexpr (KIND == GGML_TRELLIS_KIND_HASH) {
                 const uint32_t idx = ((st*(M.a0 << 16)) >> 26) + ((st*(M.a1 << 16)) >> 26);
                 wv[j] = ((const float *) tabr)[idx*WARP_SIZE + lane];
             } else {
+                // PRMT supplies a byte index in the high byte and a lane offset
+                // in the low byte. Scale both together for unpadded rows.
+                constexpr int shift = TRELLIS_MMT_PAD_VHASH ? 0 : 1;
+                const int offset = lane*(4 << shift);
                 const char * t = (const char *) tabr;
                 const uint32_t a = st*M.a0;
                 const uint32_t b = st*M.a1;
-                wv[4*j + 0] = *(const float *) (t + __byte_perm(a, lane*4, 0x5524));
-                wv[4*j + 1] = *(const float *) (t + __byte_perm(a, lane*4, 0x5534));
-                wv[4*j + 2] = *(const float *) (t + __byte_perm(b, lane*4, 0x5524));
-                wv[4*j + 3] = *(const float *) (t + __byte_perm(b, lane*4, 0x5534));
+                wv[4*j + 0] = *(const float *) (t + (__byte_perm(a, offset, 0x5524) >> shift));
+                wv[4*j + 1] = *(const float *) (t + (__byte_perm(a, offset, 0x5534) >> shift));
+                wv[4*j + 2] = *(const float *) (t + (__byte_perm(b, offset, 0x5524) >> shift));
+                wv[4*j + 3] = *(const float *) (t + (__byte_perm(b, offset, 0x5534) >> shift));
             }
         } else if (KIND == GGML_TRELLIS_KIND_HASH) {
             const uint32_t idx = (((st*M.a0) & 0xFFFF) >> 10) + (((st*M.a1) & 0xFFFF) >> 10);
@@ -1924,35 +2037,29 @@ static __device__ __forceinline__ int trellis_lean_xoff(const int e) {
     return BOTH ? TRELLIS_LEAN_X_BOTH + (e >> 5)*256 + (e & 31)*4 : TRELLIS_LEAN_V1_TAB + e*4;
 }
 
-// one hash table of the lean shared memory from its lut, each entry in the 8 float4 of its row: one lane loads each entry and shuffles spread it, so all loads are in flight at once
+// Replicate each codebook entry across the warp to keep lookups bank
+// conflict free. Eight adjacent lanes load the same value and write a row
+// in one coalesced store, with no shuffle between the load and store.
 template <int KIND, bool BOTH, int NT>
 static __device__ __forceinline__ void trellis_lean_fill(float4 * tlean, const half * __restrict__ tb) {
     constexpr int NE = KIND == GGML_TRELLIS_KIND_HASH ? 127 : 256;
-    constexpr int NB = (NE + 31)/32;  // blocks of 32 entries, one per warp
-    constexpr int NW = NT/32;
-    constexpr int NJ = (NB + NW - 1)/NW;
     constexpr int RS = BOTH ? 16 : 8;  // float4 per row
     constexpr int C0 = KIND == GGML_TRELLIS_KIND_HASH && BOTH ? 8 : 0;
-    const int lane = threadIdx.x % 32;
-    const int w    = threadIdx.x / 32;
-    float v[NJ];
+    constexpr int Q  = (NE*8 + NT - 1)/NT;
+    const int c  = threadIdx.x % 8;
+    const int e0 = threadIdx.x / 8;
+    float v[Q];
 #pragma unroll
-    for (int j = 0; j < NJ; ++j) {
-        const int e = (w + j*NW)*32 + lane;
-        v[j] = w + j*NW < NB && e < NE ? __half2float(tb[e]) : 0.0f;
+    for (int k = 0; k < Q; ++k) {
+        const int e = e0 + k*(NT/8);
+        v[k] = e < NE ? __half2float(tb[e]) : 0.0f;
     }
 #pragma unroll
-    for (int j = 0; j < NJ; ++j) {
-        if (w + j*NW < NB) {
-#pragma unroll
-            for (int q = 0; q < 8; ++q) {
-                const int   el = 4*q + lane/8;
-                const float x  = __shfl_sync(0xFFFFFFFF, v[j], el);
-                const int   e  = (w + j*NW)*32 + el;
-                if (e < NE) {
-                    tlean[e*RS + C0 + lane % 8] = make_float4(x, x, x, x);
-                }
-            }
+    for (int k = 0; k < Q; ++k) {
+        const int e = e0 + k*(NT/8);
+        const float x = v[k];
+        if (e < NE) {
+            tlean[e*RS + C0 + c] = make_float4(x, x, x, x);
         }
     }
 }
@@ -1988,8 +2095,8 @@ static __device__ __forceinline__ int trellis_lean_gidx(
     return max(sw <= Nb - 1 ? Mb + Nb - 1 - sw : Mb + Nb - 2 - sw, 0);
 }
 
-// the R strips ag .. ag + R - 1 (clamped to the last strip; rows past m are not stored) of matrix M over tiles [b_beg, b_end), x and the tile scales from shared memory; zo[row] = the row's sum
-template <int KIND, int BITS, int R, int PF, bool BOTH, bool RBS, int TILES, bool LATE>
+// the R strips ag .. ag + R - 1 (clamped to the last strip; rows past m are not stored) of matrix M over tiles [b_beg, b_end), x from global or shared memory, scales from shared memory; zo[row] = the row's sum
+template <int KIND, int BITS, int R, int PF, bool BOTH, bool RBS, int TILES, bool LATE, int STRIP_GROUPS, bool DIRECT>
 static __device__ __forceinline__ void trellis_lean_strips(
         const uint16_t * codes, const float * gs, const float * rbs, const uint32_t a0, const uint32_t a1,
         const bool colg, const int rbs_g, float * zo, const int m, const int n, const int ag,
@@ -2007,7 +2114,8 @@ static __device__ __forceinline__ void trellis_lean_strips(
 
     const int Mb = m/16;
     const int Nb = n/16;
-    const int tl = threadIdx.x / 16;
+    const int it = STRIP_GROUPS == 1 ? (int) threadIdx.x : (int) threadIdx.x % (16*TILES);
+    const int tl = it / 16;
     const int i  = threadIdx.x % 16;
     const uint32_t lane4 = (threadIdx.x % WARP_SIZE)*4 + (V1 && BOTH ? 128 : 0);
     // V1: the shared-window address of the lane's column, so that an entry's address is one multiply-add
@@ -2035,7 +2143,8 @@ static __device__ __forceinline__ void trellis_lean_strips(
         const uint32_t * w = cw + ((uint32_t) (min(ag + r, Mb - 1)*Nb + b)*TW32 + qw);
         v[0] = __ldg(w);
         v[1] = __ldg(w + qd1);
-        v[2] = __ldg(w + qd2);
+        // Account for the row's maximum starting bit offset when it is not word-aligned.
+        v[2] = (S - 1)*BITS + 16 + 32 - G > 64 ? __ldg(w + qd2) : 0;
     };
 
     // PF 1: each strip's words for the next tile load as soon as the current ones are unpacked (a whole tile ahead, no extra registers)
@@ -2051,11 +2160,19 @@ static __device__ __forceinline__ void trellis_lean_strips(
     // Only the activation depends on the preceding rotation. Start loading
     // the first tile of each strip before waiting for that activation.
     if constexpr (LATE) {
+        if constexpr (DIRECT) {
+            // The lookup table and tile scales are independent of xp.
+            __syncthreads();
+        }
         ggml_cuda_pdl_sync();
-        ggml_cuda_pdl_lc();
-        trellis_lean_stage_x<BOTH, TILES*16>(tlean, xp + b_beg*16, (b_end - b_beg)*4);
-        trellis_lean_stage_x_wait();
-        __syncthreads();
+        if constexpr (STRIP_GROUPS == 1) {
+            ggml_cuda_pdl_lc();
+        }
+        if constexpr (!DIRECT) {
+            trellis_lean_stage_x<BOTH, TILES*16*STRIP_GROUPS>(tlean, xp + b_beg*16, (b_end - b_beg)*4);
+            trellis_lean_stage_x_wait();
+            __syncthreads();
+        }
     }
 
     for (int b = b0; b < b_end; b += TILES) {
@@ -2071,7 +2188,8 @@ static __device__ __forceinline__ void trellis_lean_strips(
             // (b*16)/(n/rbs_g) without a division: exact, the quotient is far from the next integer (n < 2^22)
             gi = (int) __fmul_rn(__fadd_rn((float) (b*16), 0.5f), inv_gw);
         }
-        const float4 * x4 = (const float4 *) (tsm + trellis_lean_xoff<BOTH>((b - b_beg)*16));
+        const float4 * x4 = DIRECT ? (const float4 *) (xp + b*16) :
+                                     (const float4 *) (tsm + trellis_lean_xoff<BOTH>((b - b_beg)*16));
         const float4 xq[4] = { x4[0], x4[1], x4[2], x4[3] };
 #pragma unroll
         for (int r = 0; r < R; ++r) {
@@ -2126,13 +2244,13 @@ static __device__ __forceinline__ void trellis_lean_strips(
         }
     }
     __syncthreads();
-    if (threadIdx.x < 16*R) {
+    if (it < 16*R) {
         float sum = 0.0f;
 #pragma unroll
         for (int w = 0; w < TILES/2; ++w) {
-            sum += red[w][threadIdx.x];
+            sum += red[w][it];
         }
-        const int row = ag*16 + threadIdx.x;
+        const int row = ag*16 + it;
         if (row < m) {
             zo[row] = sum;
         }
@@ -2141,13 +2259,14 @@ static __device__ __forceinline__ void trellis_lean_strips(
 }
 
 // the same item with the general row decoder (NVFP4, state widths without a fast path): x from global memory
-template <int KIND, int R, int TILES>
+template <int KIND, int R, int TILES, int STRIP_GROUPS>
 static __device__ __forceinline__ void trellis_lean_strips_gen(
         const trellis_mat & M, const float * tab, const float * xp, float * zo, const int m, const int n, const int ag,
         const int b_beg, const int b_end, float (*red)[16*R]) {
     const int Mb = m/16;
     const int Nb = n/16;
-    const int tl = threadIdx.x / 16;
+    const int it = STRIP_GROUPS == 1 ? (int) threadIdx.x : (int) threadIdx.x % (16*TILES);
+    const int tl = it / 16;
     const int i  = threadIdx.x % 16;
     float acc[R];
 #pragma unroll
@@ -2178,13 +2297,13 @@ static __device__ __forceinline__ void trellis_lean_strips_gen(
         }
     }
     __syncthreads();
-    if (threadIdx.x < 16*R) {
+    if (it < 16*R) {
         float sum = 0.0f;
 #pragma unroll
         for (int w = 0; w < TILES/2; ++w) {
-            sum += red[w][threadIdx.x];
+            sum += red[w][it];
         }
-        const int row = ag*16 + threadIdx.x;
+        const int row = ag*16 + it;
         if (row < m) {
             zo[row] = sum;
         }
@@ -2194,26 +2313,49 @@ static __device__ __forceinline__ void trellis_lean_strips_gen(
 
 // z[split, slot, p, row] as trellis_mm_kernel writes it, for one token per matrix; a grid of resident blocks walks items ((slot*n_part + p)*ceil(Mb/R) + group)*n_split + split.
 // With ids every slot is its own item. RBS: row-group scales (V1 only). GRP: the items of a group's members (trellis_group_lean_args) one after the other.
-template <int R, int PREFETCH, bool BOTH, bool RBS, bool GRP = false, int NT = TRELLIS_LEAN_THREADS, bool SINGLE = false>
-static __global__ void __launch_bounds__(NT, 3*TRELLIS_LEAN_THREADS/NT) trellis_mm_lean_kernel(
+// Each strip group has NT threads. Groups in one block share the input and
+// codebooks, but keep separate accumulators and reductions.
+template <int R, int PREFETCH, bool BOTH, bool RBS, bool GRP = false, int NT = TRELLIS_LEAN_THREADS,
+          bool SINGLE = false, int STRIP_GROUPS = 1>
+static __global__ void __launch_bounds__(NT*STRIP_GROUPS, (STRIP_GROUPS == 2 ? 2 : 3*TRELLIS_LEAN_THREADS/NT)) trellis_mm_lean_kernel(
         const uint16_t * __restrict__ codes_a, const int32_t * __restrict__ desc_a, const half * __restrict__ gamma_a,
         const half * __restrict__ lut_a, const float * xr_a, float * z_a, const float * __restrict__ rbs_a,
         const int32_t * ids, const int64_t ids_s0, const int64_t ids_s1, const int n_used,
         const int m_a, const int n_a, const int n_part, const int n_slot, const int n_split_a, const int tps_a,
         const int rbs_g_a, const float inv_gw_a, const trellis_group_lean_t<GRP> grp) {
     static_assert(!SINGLE || (BOTH && !GRP && !RBS), "one item per block is for mixed expert matrices");
-    // On Hopper overlap the next expert tile's code loads with the current tile's dot products.
-#if __CUDA_ARCH__ == GGML_CUDA_CC_HOPPER
-    constexpr int  PF   = R == 2 && BOTH && !GRP ? 1 : PREFETCH;
-    constexpr bool LATE = SINGLE || (R == 4 && !BOTH && !GRP && !RBS);
+    static_assert(STRIP_GROUPS == 1 || (SINGLE && STRIP_GROUPS == 2 && R == 2), "only paired expert strips share a block");
+
+    // Each half warp reads the same four vectors. On Hopper and SM100
+    // direct loads after the dependency wait avoid staging a copy of x
+    // in every block. Keep the shared-memory reservation unchanged so
+    // the occupancy-based column splits and reduction order stay fixed.
+#if __CUDA_ARCH__ == GGML_CUDA_CC_HOPPER || __CUDA_ARCH__ == GGML_CUDA_CC_BLACKWELL_SM100
+    constexpr bool DIRECT = true;
+    constexpr int  PF     = R == 2 && BOTH && !GRP ? 1 : PREFETCH;
+    constexpr bool LATE   = SINGLE || (R == 4 && !BOTH && (!GRP || __CUDA_ARCH__ == GGML_CUDA_CC_BLACKWELL_SM100) && !RBS);
 #else
-    constexpr int  PF   = PREFETCH;
-    constexpr bool LATE = false;
+    constexpr bool DIRECT = false;
+    constexpr int  PF     = PREFETCH;
+#    if __CUDA_ARCH__ == GGML_CUDA_CC_AMPERE
+    constexpr bool LATE   = R == 4 && !BOTH && !RBS;
+#    else
+    constexpr bool LATE   = false;
+#    endif
 #endif
+
+    // The output rotation can prefetch signs and scales for the same
+    // experts. Its first read of the matmul result still waits for us.
+    if constexpr (STRIP_GROUPS == 2) {
+        ggml_cuda_pdl_lc();
+    }
     extern __shared__ float4 tlean[];
     __shared__ float tab[256];
-    __shared__ float red[NT/32][16*R];
-    __shared__ float gs[TRELLIS_LEAN_GMAX];
+    __shared__ float red_all[STRIP_GROUPS][NT/32][16*R];
+    __shared__ float gs[TRELLIS_LEAN_GMAX + (STRIP_GROUPS - 1)*R];
+    constexpr int TPB = NT*STRIP_GROUPS;
+    const int sub = STRIP_GROUPS == 1 ? 0 : threadIdx.x/NT;
+    auto red = red_all[sub];
 
     constexpr int H = GGML_TRELLIS_KIND_HASH;
     constexpr int C = GGML_TRELLIS_KIND_VHASH;
@@ -2272,7 +2414,7 @@ static __global__ void __launch_bounds__(NT, 3*TRELLIS_LEAN_THREADS/NT) trellis_
             }
         }
         const int sp   = it % n_split; it /= n_split;
-        const int g    = SINGLE ? (int) blockIdx.x : it % MbR;     it /= MbR;
+        const int g    = SINGLE ? (int) blockIdx.x*STRIP_GROUPS + sub : it % MbR;     it /= MbR;
         int p    = SINGLE ? (int) blockIdx.y : it % n_part;  it /= n_part;
         int slot = SINGLE ? (int) blockIdx.z : it;
         if constexpr (SINGLE) {
@@ -2300,12 +2442,12 @@ static __global__ void __launch_bounds__(NT, 3*TRELLIS_LEAN_THREADS/NT) trellis_
         const float * xp = xr + ((int64_t) slot*n_part + p)*n;
         float *       zo = z + (((int64_t) sp*n_slot + slot)*n_part + p)*m;
 
-        // after the first item, x is staged while the ids, descriptor and scales load; the first item stages it after the PDL wait
-        if (synced && !LATE) {
-            trellis_lean_stage_x<BOTH, NT>(tlean, xp + b_beg*16, (b_end - b_beg)*4);
+        // When staging x, overlap later copies with the descriptor and scale loads.
+        if (synced && !LATE && !DIRECT) {
+            trellis_lean_stage_x<BOTH, TPB>(tlean, xp + b_beg*16, (b_end - b_beg)*4);
         }
 
-        const int e    = SINGLE ? ids[slot*ids_s0] : trellis_expert(ids, slot, n_used, ids_s0, ids_s1);
+        const int e    = GRP ? 0 : SINGLE ? ids[slot*ids_s0] : trellis_expert(ids, slot, n_used, ids_s0, ids_s1);
         const int im   = e*n_part + p;
         const int32_t * d = desc + im*GGML_TRELLIS_DESC;
         const int kind = d[0];
@@ -2324,14 +2466,14 @@ static __global__ void __launch_bounds__(NT, 3*TRELLIS_LEAN_THREADS/NT) trellis_
 
         const bool fast = (kind == H && bits >= 1 && bits <= 4) || (BOTH && kind == C && bits >= 2 && bits <= 10);
         if (fast && kind == C && d[3] != t3) {
-            trellis_lean_fill<C, BOTH, NT>(tlean, M.tb);
+            trellis_lean_fill<C, BOTH, TPB>(tlean, M.tb);
             t3 = d[3];
             if constexpr (!SINGLE) {
                 __syncthreads();
             }
         }
         if (fast && kind == H && d[3] != t1) {
-            trellis_lean_fill<H, BOTH, NT>(tlean, M.tb);
+            trellis_lean_fill<H, BOTH, TPB>(tlean, M.tb);
             t1 = d[3];
             if constexpr (!SINGLE) {
                 __syncthreads();
@@ -2346,15 +2488,16 @@ static __global__ void __launch_bounds__(NT, 3*TRELLIS_LEAN_THREADS/NT) trellis_
         }
 
         // the item's tile scales (trellis_lean_gidx): loaded before the PDL wait, stored with x
-        const int ng = (b_end - b_beg) + (M.colg ? 0 : R - 1);
+        const int ag0 = (g - sub)*R;
+        const int ng = (b_end - b_beg) + (M.colg ? 0 : R*STRIP_GROUPS - 1);
         float gv = 0.0f;
         if (fast && (int) threadIdx.x < ng) {
-            gv = __half2float(M.gamma[trellis_lean_gidx(M.colg, Mb, Nb, g*R, b_beg, threadIdx.x)]);
+            gv = __half2float(M.gamma[trellis_lean_gidx(M.colg, Mb, Nb, ag0, b_beg, threadIdx.x)]);
         }
 
         // prefetch the first tile of each strip (its first and last word: its one or two 128-byte lines) into L1 before the PDL wait
         if (fast && (!LATE || SINGLE)) {
-            const int b0 = b_beg + (int) threadIdx.x/16;
+            const int b0 = b_beg + ((int) threadIdx.x - sub*NT)/16;
             const int i  = threadIdx.x % 16;
             if (b0 < b_end && (i == 0 || i == 15)) {
                 const int tw32 = (kind == H ? 8 : 2)*bits;
@@ -2369,9 +2512,13 @@ static __global__ void __launch_bounds__(NT, 3*TRELLIS_LEAN_THREADS/NT) trellis_
         // PDL: the inputs (xr) come from the kernel before this one; tables, descriptors and ids do not
         if (LATE ? !fast : !synced) {
             ggml_cuda_pdl_sync();
-            ggml_cuda_pdl_lc();
+            if constexpr (STRIP_GROUPS == 1) {
+                ggml_cuda_pdl_lc();
+            }
             synced = true;
-            trellis_lean_stage_x<BOTH, NT>(tlean, xp + b_beg*16, (b_end - b_beg)*4);
+            if constexpr (!DIRECT) {
+                trellis_lean_stage_x<BOTH, TPB>(tlean, xp + b_beg*16, (b_end - b_beg)*4);
+            }
         }
 
         if (fast) {
@@ -2379,18 +2526,20 @@ static __global__ void __launch_bounds__(NT, 3*TRELLIS_LEAN_THREADS/NT) trellis_
                 gs[threadIdx.x] = gv;
             }
             for (int k = threadIdx.x + blockDim.x; k < ng; k += blockDim.x) {
-                gs[k] = __half2float(M.gamma[trellis_lean_gidx(M.colg, Mb, Nb, g*R, b_beg, k)]);
+                gs[k] = __half2float(M.gamma[trellis_lean_gidx(M.colg, Mb, Nb, ag0, b_beg, k)]);
             }
         }
         if (!LATE || !fast) {
-            trellis_lean_stage_x_wait();
+            if constexpr (!DIRECT) {
+                trellis_lean_stage_x_wait();
+            }
             if (fast) {
                 __syncthreads();
             }
         }
 
-#define TRELLIS_LEAN(K_, B_) trellis_lean_strips<K_, B_, R, PF, BOTH, RBS, NT/16, LATE>( \
-        M.codes, gs, M.rbs, M.a0, M.a1, M.colg, M.rbs_g, zo, m, n, g*R, b_beg, b_end, red, inv_gw, xp)
+#define TRELLIS_LEAN(K_, B_) trellis_lean_strips<K_, B_, R, PF, BOTH, RBS, NT/16, LATE, STRIP_GROUPS, DIRECT>( \
+        M.codes, gs + (M.colg ? 0 : sub*R), M.rbs, M.a0, M.a1, M.colg, M.rbs_g, zo, m, n, g*R, b_beg, b_end, red, inv_gw, xp)
         switch (fast ? kind*16 + bits : -1) {
             case H*16 +  1: TRELLIS_LEAN(H,  1); break;
             case H*16 +  2: TRELLIS_LEAN(H,  2); break;
@@ -2407,13 +2556,18 @@ static __global__ void __launch_bounds__(NT, 3*TRELLIS_LEAN_THREADS/NT) trellis_
             case C*16 + 10: if constexpr (BOTH) { TRELLIS_LEAN(C, 10); } break;
             default:
                 switch (kind) {
-                    case H:  trellis_lean_strips_gen<H, R, NT/16>(M, tab, xp, zo, m, n, g*R, b_beg, b_end, red); break;
-                    case C:  trellis_lean_strips_gen<C, R, NT/16>(M, tab, xp, zo, m, n, g*R, b_beg, b_end, red); break;
-                    default: trellis_lean_strips_gen<GGML_TRELLIS_KIND_NVFP4, R, NT/16>(M, tab, xp, zo, m, n, g*R, b_beg, b_end, red); break;
+                    case H:  trellis_lean_strips_gen<H, R, NT/16, STRIP_GROUPS>(M, tab, xp, zo, m, n, g*R, b_beg, b_end, red); break;
+                    case C:  trellis_lean_strips_gen<C, R, NT/16, STRIP_GROUPS>(M, tab, xp, zo, m, n, g*R, b_beg, b_end, red); break;
+                    default: trellis_lean_strips_gen<GGML_TRELLIS_KIND_NVFP4, R, NT/16, STRIP_GROUPS>(M, tab, xp, zo, m, n, g*R, b_beg, b_end, red); break;
                 }
                 break;
         }
 #undef TRELLIS_LEAN
+        // The full grid already covers every item in these cases. Avoid
+        // keeping pointers and accumulators live for another iteration.
+        if constexpr (SINGLE || (R == 4 && !BOTH && (GRP || RBS))) {
+            break;
+        }
     }
 }
 
@@ -3261,7 +3415,7 @@ static __global__ void __launch_bounds__(TRELLIS_MMT_THREADS, 2) trellis_mmt_ker
         trellis_lean_fill<GGML_TRELLIS_KIND_HASH, false, TRELLIS_MMT_THREADS>((float4 *) tabr, M.tb);
         __syncthreads();
     } else if (WIDE && kind == GGML_TRELLIS_KIND_VHASH && M.bits >= 2 && M.bits <= 10) {
-        trellis_lean_fill<GGML_TRELLIS_KIND_VHASH, true, TRELLIS_MMT_THREADS>((float4 *) tabr, M.tb);
+        trellis_lean_fill<GGML_TRELLIS_KIND_VHASH, TRELLIS_MMT_PAD_VHASH, TRELLIS_MMT_THREADS>((float4 *) tabr, M.tb);
         __syncthreads();
     } else {
         trellis_mmt_tables(M, kind, tab, tabr);
@@ -3310,7 +3464,7 @@ static int trellis_lean_r(const int device, const size_t smax) {
 }
 
 // fn(kernel, index of the instantiation in [0, TRELLIS_LEAN_N_INST), threads per block); nt: threads per block of the R = 4 kernel with both tables and no group
-#define TRELLIS_LEAN_N_INST 16
+#define TRELLIS_LEAN_N_INST 17
 template <bool GRP, typename F>
 static void trellis_lean_with(const int r, const bool both, const bool rbs, F && fn, const int nt = TRELLIS_LEAN_THREADS) {
     constexpr int G = GRP ? 6 : 0;
@@ -3643,8 +3797,13 @@ static void trellis_mm_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst, 
         const int occ256 = trellis_lean_occ(trellis_mm_lean_kernel<4, 1, true, false, false>, 3, ctx.device, lean_smax);
         lean_nt = occ256 >= 3 ? 256 : occ256 == 2 ? 384 : 768;
     }
+    bool paired = false;
     auto with_lean = [&](auto && fn) {
-        trellis_lean_with<false>(lean_r, lean_both, rbs != nullptr, fn, lean_nt);
+        if (paired) {
+            fn(trellis_mm_lean_kernel<2, 1, true, false, false, TRELLIS_LEAN_THREADS, true, 2>, 16, 2*TRELLIS_LEAN_THREADS);
+        } else {
+            trellis_lean_with<false>(lean_r, lean_both, rbs != nullptr, fn, lean_nt);
+        }
     };
     dim3   lean_grid;
     size_t lean_smem = 0;
@@ -3659,17 +3818,27 @@ static void trellis_mm_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst, 
     }
 
     // Schedule after choosing column splits so that row tiling never changes the reduction tree.
-    // On Hopper three adjacent strips per CTA fit a whole routed matmul in one wave.
-    // For a dense projection with a short second wave, four strips amortize table setup.
-    if (lean_r == 2 && n_tokens == 1 && ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_HOPPER) {
-        if (ids && lean_both && n_split == 1) {
-            const int64_t groups = (int64_t) ((Mb + 2)/3)*n_part*n_z;
-            if (groups > 2*nsm && groups <= 3*nsm && n_part <= 65535 && n_z <= 65535) {
-                lean_r = 3;
+    // Use three strips per block on SM90. On SM100 two groups of two
+    // strips share the lookup tables, covering four strips per block.
+    // Keep the original reduction order within each group.
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (lean_r == 2 && n_tokens == 1 && (cc == GGML_CUDA_CC_HOPPER || cc == GGML_CUDA_CC_BLACKWELL_SM100)) {
+        // A paired block signals the output rotation before waiting for
+        // the input rotation. If the latter copies IDs for an aliased output,
+        // keep the ordinary schedule so the copies are ready for preloading.
+        const bool staging_ids = cc == GGML_CUDA_CC_BLACKWELL_SM100 && epi && epi->stage && !in_ahead;
+        if (ids && lean_both && n_split == 1 && !staging_ids) {
+            const int strips = cc == GGML_CUDA_CC_BLACKWELL_SM100 ? 4 : 3;
+            const int blocks = strips == 4 ? 2 : 3;
+            const int rows   = (Mb + strips - 1)/strips;
+            const int64_t groups = (int64_t) rows*n_part*n_z;
+            if (groups > (blocks - 1)*nsm && groups <= blocks*nsm && n_part <= 65535 && n_z <= 65535) {
+                lean_r = strips;
+                paired = strips == 4;
                 with_lean([&](auto kernel, const int ik, const int threads) {
                     trellis_lean_occ(kernel, ik, ctx.device, lean_smax, threads);
                 });
-                lean_grid = dim3((Mb + 2)/3, n_part, n_z);
+                lean_grid = dim3(rows, n_part, n_z);
             }
         } else if (!ids && !lean_both && (int64_t) ((Mb + 1)/2)*n_part*n_split > lean_grid.x) {
             lean_r = 4;
@@ -3679,6 +3848,12 @@ static void trellis_mm_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst, 
                 lean_grid = dim3((unsigned) std::min<int64_t>(groups*n_split, (int64_t) nsm*occ));
             });
         }
+    }
+
+    // As in the grouped case, give each four-strip block with row
+    // scales one item, so it need not retain state across iterations.
+    if (lean_r == 4 && rbs && !lean_both) {
+        lean_grid = dim3((unsigned) ((int64_t) ((Mb + 3)/4)*n_part*n_z*n_split));
     }
 
     // 2 .. 8 slots per matrix (a speculative verify step): the multi-column lean decode (trellis_mm_leanmc_kernel)
@@ -3797,22 +3972,22 @@ static void trellis_mm_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst, 
             n_pass /= 2;
         }
         const dim3 grid((Mb + 3)/4, n_part, ids ? n_z : (n_slot + n_pass - 1)/n_pass);
-        // The wide variant uses a 64 KiB per-block lookup table in shared
-        // memory. It skips edge checks only for complete 64 x 64 weight tiles.
-        constexpr size_t wide_smem = trellis_mmt_smem(false) + 48*1024;
+        // Replace the 16 KiB half table with a 32 or 64 KiB float table.
+        // Only complete 64 x 64 weight tiles can skip the boundary checks.
+        const auto & dev = ggml_cuda_info().devices[ctx.device];
+        const size_t wide_smem = trellis_mmt_smem(false) + (dev.cc == GGML_CUDA_CC_AMPERE ? 16 : 48)*1024;
         auto launch = [&](auto pre_c, auto wide_c) {
             constexpr bool PRE  = decltype(pre_c)::value;
             constexpr bool WIDE = decltype(wide_c)::value;
-            constexpr size_t smem = WIDE ? wide_smem : trellis_mmt_smem(PRE);
+            const size_t smem = WIDE ? wide_smem : trellis_mmt_smem(PRE);
             auto kernel = trellis_mmt_kernel<PRE, WIDE>;
             CUDA_SET_SHARED_MEMORY_LIMIT(kernel, smem);
             kernel<<<grid, TRELLIS_MMT_THREADS, smem, stream>>>(
                 (const uint16_t *) codes->data, (const int32_t *) desc->data, (const half *) gamma->data,
                 (const half *) lut->data, wd.get(), xh.get(), zb.get(), rbs_d, uniq, offs, lists, n_uniq, m, n, n_part, n_slot, n_pass, rbs_g);
         };
-        const auto & dev = ggml_cuda_info().devices[ctx.device];
-        const bool hopper = dev.cc == GGML_CUDA_CC_HOPPER;
-        if (pre && hopper && n_part == 1) {
+        // On SM80 the library GEMM can use a different reduction tree.
+        if (pre && (dev.cc == GGML_CUDA_CC_HOPPER || dev.cc == GGML_CUDA_CC_BLACKWELL_SM100) && n_part == 1) {
             // These dense operands are already staged by the multi-pass path. One part
             // makes the output a contiguous column-major matrix of shape [m, n_slot].
             const float alpha = 1.0f;
@@ -3824,7 +3999,7 @@ static void trellis_mm_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst, 
                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
         } else if (pre) {
             launch(std::true_type{}, std::false_type{});
-        } else if (ids && hopper && dev.smpbo >= wide_smem + 4096 &&
+        } else if (ids && ggml_cuda_inkling_fast_path(dev.cc) && dev.smpbo >= wide_smem + 4096 &&
                    m % TRELLIS_MMT_ROWS == 0 && n % TRELLIS_MMT_COLS == 0) {
             launch(std::false_type{}, std::true_type{});
         } else {
@@ -4240,17 +4415,19 @@ bool ggml_cuda_op_trellis_mm_group(ggml_backend_cuda_context & ctx, ggml_tensor 
 
     // Match the grouped row count to a single wave, retaining both the original
     // column splits and the offsets of each member in the split-sum buffer.
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
     if (!mc && r == 2 && !both && !rbs && groups*n_split > grid &&
-            ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_HOPPER) {
-        int64_t rows3 = 0;
+            (cc == GGML_CUDA_CC_HOPPER || cc == GGML_CUDA_CC_BLACKWELL_SM100)) {
+        const int strips = cc == GGML_CUDA_CC_BLACKWELL_SM100 && n_split == 3 ? 4 : 3;
+        int64_t rows = 0;
         for (int o = 0; o < n_ops; ++o) {
-            rows3 += (ggml_get_op_params_i32(ops[o], 0)/16 + 2)/3;
+            rows += (ggml_get_op_params_i32(ops[o], 0)/16 + strips - 1)/strips;
         }
-        if (rows3*n_split > 2*nsm && rows3*n_split <= 3*nsm) {
-            r = 3;
+        if (rows*n_split > 2*nsm && rows*n_split <= 3*nsm) {
+            r = strips;
             trellis_lean_with<true>(r, both, rbs, [&](auto kernel, const int ik, const int threads) {
                 const int occ = trellis_lean_occ(kernel, ik, ctx.device, smax, threads);
-                grid = (int) std::min<int64_t>(rows3*n_split, (int64_t) nsm*occ);
+                grid = (int) std::min<int64_t>(rows*n_split, (int64_t) nsm*occ);
             });
         }
     }
@@ -4304,8 +4481,19 @@ bool ggml_cuda_op_trellis_mm_group(ggml_backend_cuda_context & ctx, ggml_tensor 
         z  += (int64_t) n_split*n_slot*m;
     }
 
+    // Issue one item per block for the four-strip, hash-only group kernel.
+    if (!mc && r == 4 && !both) {
+        grid = ga.n_items;
+    }
+
     // the input phases as trellis_rot_launch runs them (radix 12, shared memory past a warp); slot s (grid z) reads x + s*n and writes xr + s*n
-    {
+    if (!mc && rot_in == 768 && cc == GGML_CUDA_CC_BLACKWELL_SM100 && ggml_cuda_inkling_fast_path(cc)) {
+        ggml_cuda_kernel_launch(trellis_rotate_in_kernel<false, true>, {dim3(n/rot_in, n_ops), dim3(768), 0, stream},
+            (const float *) nullptr, (float *) nullptr, (const int32_t *) nullptr, (int64_t) 0,
+            (const int32_t *) nullptr, (const uint8_t *) nullptr, (int64_t) 0, (const float *) nullptr, (int64_t) 0,
+            n, (const float *) nullptr, (const float *) nullptr, gi);
+        CUDA_CHECK(cudaGetLastError());
+    } else {
         const int T = rot_in/12;
         const ggml_cuda_trellis_epi none = {};
         ggml_cuda_kernel_launch(trellis_rot_kernel<12, 1, false, false, 1, true>,
@@ -4382,12 +4570,24 @@ bool ggml_cuda_op_trellis_mm_group(ggml_backend_cuda_context & ctx, ggml_tensor 
         }
         if (go.n_ops > 0) {
             GGML_ASSERT(shm <= ggml_cuda_info().devices[ctx.device].smpbo);
-            bool small = n_slot == 1 && n_split == 2 && ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_HOPPER;
-            for (int i = 0; i < go.n_ops; ++i) {
-                const int v = go.op[i].variant;
-                small &= v == 1201 || v == 101 || v == 102 || v == 104;
+            bool rows = ggml_cuda_inkling_fast_path(cc) && n_slot == 1 && n_split >= 2 && n_split <= 4;
+            for (int i = 0; rows && i < go.n_ops; ++i) {
+                const auto & op = go.op[i];
+                const auto & e  = op.epi;
+                const int    v  = op.variant;
+                rows = (v == 1201 || v == 101 || v == 102 || v == 104) && op.T % WARP_SIZE == 0 &&
+                       !e.gate && !e.dyn && (e.K == 0 || e.K == 4) &&
+                       (e.rlen == 0 || e.rlen == 16 || e.rlen == 128) && (!e.rlen || op.T % e.rlen == 0);
             }
-            auto kernel = small ? trellis_rot_out_slot_group_kernel<2> : trellis_rot_out_slot_group_kernel<0>;
+            auto kernel = trellis_rot_out_slot_group_kernel;
+            if (rows) {
+                shm = threads*sizeof(float);
+                switch (n_split) {
+                    case 2: kernel = trellis_group_rows<2>; break;
+                    case 3: kernel = trellis_group_rows<3>; break;
+                    case 4: kernel = trellis_group_rows<4>; break;
+                }
+            }
             if (shm > 48*1024) {
                 CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) shm));
             }

@@ -2,6 +2,7 @@
 #include "common.cuh"
 #include "unary.cuh"
 #include "mmvf.cuh"
+#include "inkling2.cuh"
 #include "mmf.cuh"
 #include "convert.cuh"
 
@@ -700,6 +701,53 @@ static void mul_mat_vec_f_cuda(
         stride_channel_dst, nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// Single column of a 2304-wide FP32 router. Keep the generic kernel's
+// 256-thread dot products and butterfly reductions in the same order.
+static __global__ void mmvf_router(const float2 * w, const float2 * x, float * dst) {
+    const int t = threadIdx.x;
+    w += blockIdx.x*1152;
+    float2 wv[5];
+    float2 xv[5];
+#pragma unroll
+    for (int i = 0; i < 5; ++i) {
+        const int k = i*256 + t;
+        if (k < 1152) {
+            wv[i] = w[k];
+        }
+    }
+    ggml_cuda_pdl_sync();
+    ggml_cuda_pdl_lc();
+#pragma unroll
+    for (int i = 0; i < 5; ++i) {
+        const int k = i*256 + t;
+        if (k < 1152) {
+            xv[i] = x[k];
+        }
+    }
+    float s = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 5; ++i) {
+        if (i*256 + t < 1152) {
+            ggml_cuda_mad(s, wv[i].x, xv[i].x);
+            ggml_cuda_mad(s, wv[i].y, xv[i].y);
+        }
+    }
+    __shared__ float part[8];
+    s = warp_reduce_sum<32, true>(s);
+    if (t % 32 == 0) {
+        part[t/32] = s;
+    }
+    __syncthreads();
+    if (t < 32) {
+        s = warp_reduce_sum<32, true>(t < 8 ? part[t] : 0.0f);
+        if (t == 0) {
+            dst[blockIdx.x] = s;
+        }
+    }
+}
+#endif
+
 void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
     const ggml_cuda_mm_fusion_args_host * fusion) {
     // a BF16 src1 only for BF16 and FP8 weights
@@ -730,6 +778,18 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor 
     const float   * src1_d =       (const float   *) src1->data;
     const int32_t *  ids_d = ids ? (const int32_t *)  ids->data : nullptr;
     float         *  dst_d =       (float         *)  dst->data;
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (!ids && !fusion && src0->type == GGML_TYPE_F32 && ne00 == 2304 && ne01 == 128 &&
+            ggml_nelements(src1) == ne00 && ggml_nelements(dst) == ne01 && ggml_is_contiguous(src0) &&
+            (uintptr_t) src0->data % alignof(float2) == 0 && (uintptr_t) src1->data % alignof(float2) == 0 && src0->buffer &&
+            ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+            ggml_cuda_inkling_fast_path(cc)) {
+        ggml_cuda_kernel_launch(mmvf_router, {dim3(128), dim3(256), 0, ctx.stream()},
+            (const float2 *) src0->data, (const float2 *) src1->data, dst_d);
+        return;
+    }
+#endif
 
     ggml_cuda_mm_fusion_args_device fusion_local{};
 

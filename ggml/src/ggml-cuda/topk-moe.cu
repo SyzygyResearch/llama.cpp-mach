@@ -143,7 +143,8 @@ static __device__ constexpr int calc_experts_per_thread(int n_experts, int warp_
     return n_experts / warp_size + 1;
 }
 
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __CUDA_ARCH__ == GGML_CUDA_CC_HOPPER
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && \
+    (__CUDA_ARCH__ == GGML_CUDA_CC_AMPERE || __CUDA_ARCH__ == GGML_CUDA_CC_HOPPER || __CUDA_ARCH__ == GGML_CUDA_CC_BLACKWELL_SM100)
 // The warp's unsigned reduction compares all 32 lanes at once. Map the biased
 // scores to ordered integer keys, folding signed zero before breaking ties by ID.
 // Keep each unbiased weight in the same lane for the subsequent normalization.
@@ -311,7 +312,8 @@ __global__ void topk_moe_cuda(const float *         logits,
 
     ggml_cuda_pdl_lc();
     int first = 0;
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __CUDA_ARCH__ == GGML_CUDA_CC_HOPPER
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && \
+    (__CUDA_ARCH__ == GGML_CUDA_CC_AMPERE || __CUDA_ARCH__ == GGML_CUDA_CC_HOPPER || __CUDA_ARCH__ == GGML_CUDA_CC_BLACKWELL_SM100)
     if constexpr (has_bias && n_experts == 128 && warp_size == 32) {
         if (n_expert_used == 8) {
             topk_moe_select8(wt, selection_wt, config.with_norm, ids, output_weights[0], wt_sum);

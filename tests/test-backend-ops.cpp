@@ -13097,8 +13097,14 @@ struct test_trellis_mm : public test_case {
                     rows[k] = 5 + (int64_t) k;
                 }
                 ggml_backend_tensor_set(t, rows.data(), 0, rows.size()*sizeof(int64_t));
-            } else if (t->op == GGML_OP_NONE && t->view_src == NULL) {
-                init_tensor_uniform(t);
+            } else if (t->view_src == NULL) {
+                if (t->op == GGML_OP_NONE) {
+                    init_tensor_uniform(t);
+                } else {
+                    // The backend comparison copies the whole graph before execution,
+                    // including intermediate results. Leave the input views intact.
+                    ggml_backend_tensor_memset(t, 0xcd, 0, ggml_nbytes(t));
+                }
             }
         }
     }
@@ -14697,6 +14703,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_trellis_mm(48, 256, 1, 0, 1, 33, true, 256, 1, 3, 2, true));
     test_cases.emplace_back(new test_trellis_mm(192, 96, 1, 9, 4, 30, false, 96, 192));
     test_cases.emplace_back(new test_trellis_mm(1152, 2304, 2, 18, 8, 40, true, 768, 384));
+    // Full 64 x 64 tiles with a one-column tail. Every expert sees all 65 tokens,
+    // and the 16 gate/up matrices cover every codec in test_trellis_mm::cfgs().
+    test_cases.emplace_back(new test_trellis_mm(128, 192, 2, 8, 8, 65, true, 192, 64, -1, 0, false, true));
     // io scales: decode with split columns, no rotation, every kind, experts, tensor-core path
     for (int cfg : { 0, 4, 8 }) {
         test_cases.emplace_back(new test_trellis_mm(768, 3072, 1, 0, 1, 1, true, 3072, 768, cfg, 0, false, true));
@@ -14706,6 +14715,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int cfg : { 3, 8 }) {
         if (cfg != 8) {
             test_cases.emplace_back(new test_trellis_group(cfg, true,  0, "KVRQ"));
+            test_cases.emplace_back(new test_trellis_group(cfg, true,  8, "KVRQG"));
             test_cases.emplace_back(new test_trellis_group(cfg, false, 8, "KVRQ"));
             test_cases.emplace_back(new test_trellis_group(cfg, true,  8, "RQK"));
             test_cases.emplace_back(new test_trellis_group(cfg, false, 0, "QR"));
@@ -16476,6 +16486,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_w4a8(GGML_TYPE_NVFP4, GGML_TYPE_F32,   64, 13, 4608, {3, 2}, {2, 2}));
     // 4-bit src1 with broadcast: src1 rows of different magnitudes, so a wrong row, channel or sample of the src1 scales changes the result
     test_cases.emplace_back(new test_mul_mat_rows_scaled(GGML_TYPE_NVFP4, GGML_TYPE_F32, 63, 13, 4608, {3, 2}, {2, 2}));
+    // Single-token router with resident FP32 weights and a half-block tail.
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 128, 1, 2304, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
     // 8-bit and 4-bit src1 with the weights in a WEIGHTS buffer (with PDL the kernel reads them before the wait)
     test_cases.emplace_back(new test_mul_mat        (GGML_TYPE_NVFP4, GGML_TYPE_F32, 6170, 13, 4608, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
     test_cases.emplace_back(new test_mul_mat_src1_q4(GGML_TYPE_NVFP4, GGML_TYPE_F32, 6170, 13, 4608, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
@@ -17883,6 +17895,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
         test_cases.emplace_back(new test_flash_attn_ext_bias_indexed( 64, 2, 3, 768,  7, 2,   17, kv_rows, false));
+        test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 8, 3, 256,  1, 1, 1025, kv_rows));
         test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 8, 3, 512, 65, 1, 1025, kv_rows));
         test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 768, 1, 1, 17, kv_rows, true, GGML_TYPE_F8_E4M3));
         for (ggml_type type : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {

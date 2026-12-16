@@ -248,6 +248,14 @@ GeForce RTX 3070      8.6
 cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES="86;89"
 ```
 
+For packed Majorana-1 inference, include the target GPU's architecture so the CUDA backend can select its optimized kernels.
+Use `80-real` for A100, `90-real` for H100 or H200, and `100-real` for B200.
+With CUDA 12.8 or later, one build can target all four GPUs.
+
+```bash
+cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES="80-real;90-real;100-real"
+```
+
 ### Overriding the CUDA Version
 
 If you have multiple CUDA installations on your system and want to compile llama.cpp for a specific one, e.g. for CUDA 11.7 installed under `/opt/cuda-11.7`:
