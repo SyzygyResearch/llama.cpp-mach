@@ -47,6 +47,19 @@ cmake --build build --config Release -j
 
 GPU offload is automatic in GPU builds (no `-ngl` flag needed).
 
+### Windows x64 CPUs without AVX2
+
+Keep the `ggml-cpu-*.dll` files next to `llama-server.exe` and `llama-cli.exe`.
+The Windows builds select a compatible CPU backend at startup. If an older
+archive fails to start on a CPU without AVX2, use a build that includes
+`ggml-cpu-x64.dll`, or build from an x64 Native Tools Command Prompt with
+the backend flag for your GPU.
+
+```bat
+cmake -B build -DGGML_VULKAN=ON -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON
+cmake --build build --config Release -j
+```
+
 ## Vision
 
 The multimodal variant pairs the same language GGUF with a projector file — get both from [SyzygyResearch/Mach-1-Additive-35B-Multimodal-GGUF](https://huggingface.co/SyzygyResearch/Mach-1-Additive-35B-Multimodal-GGUF):
