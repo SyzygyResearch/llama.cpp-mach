@@ -116,11 +116,16 @@ jobs:
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
           cmake -S . -B build -G "Ninja Multi-Config" ^
             -DGGML_NATIVE=OFF ^
+            -DGGML_BACKEND_DL=ON ^
+            -DGGML_CPU_ALL_VARIANTS=ON ^
             -DLLAMA_BUILD_UI=OFF ^
             -DGGML_CUDA=ON ^
             -DCMAKE_CUDA_ARCHITECTURES="${{ matrix.cuda == '12.4' && '75;80;86;89;90' || '75;80;86;89;90;100;120' }}"
           set /A NINJA_JOBS=%NUMBER_OF_PROCESSORS%-1
           cmake --build build --config Release -j %NINJA_JOBS%
+      - name: Check the baseline x64 CPU backend
+        shell: pwsh
+        run: ./.github/scripts/check-windows-cpu.ps1
       - name: Pack
         shell: pwsh
         run: |
@@ -150,9 +155,17 @@ jobs:
         shell: cmd
         run: |
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
-          cmake -S . -B build -G "Ninja Multi-Config" -DGGML_NATIVE=OFF -DLLAMA_BUILD_UI=OFF -DGGML_VULKAN=ON
+          cmake -S . -B build -G "Ninja Multi-Config" ^
+            -DGGML_NATIVE=OFF ^
+            -DGGML_BACKEND_DL=ON ^
+            -DGGML_CPU_ALL_VARIANTS=ON ^
+            -DLLAMA_BUILD_UI=OFF ^
+            -DGGML_VULKAN=ON
           set /A NINJA_JOBS=%NUMBER_OF_PROCESSORS%-1
           cmake --build build --config Release -j %NINJA_JOBS%
+      - name: Check the baseline x64 CPU backend
+        shell: pwsh
+        run: ./.github/scripts/check-windows-cpu.ps1
       - name: Pack
         shell: pwsh
         run: |
