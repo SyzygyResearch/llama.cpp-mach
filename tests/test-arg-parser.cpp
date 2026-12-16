@@ -1,11 +1,15 @@
 #include "arg.h"
 #include "common.h"
 #include "download.h"
+#include "ggml-cpp.h"
+#include "gguf.h"
 #include "llama.h"
 #include "speculative.h"
 
 #include <cmath>
+#include <filesystem>
 #include <limits>
+#include <random>
 #include <string>
 #include <vector>
 #include <sstream>
@@ -261,6 +265,41 @@ static void test(void) {
     argv = {"binary_name", "-m", "model_file.gguf"};
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
     assert(params.model.path == "model_file.gguf");
+
+    {
+        const auto path = std::filesystem::temp_directory_path() /
+            ("test-mach-split-" + std::to_string(std::random_device{}()) + ".gguf");
+        auto check_mode = [&](const char * arch, uint32_t version, const char * mode,
+                              llama_split_mode expected, bool trellis = false) {
+            gguf_context_ptr meta(gguf_init_empty());
+            gguf_set_val_str(meta.get(), "general.architecture", arch);
+            if (version) {
+                gguf_set_val_u32(meta.get(), "mach1.format_version", version);
+            }
+            if (trellis) {
+                const char * names[] = { "blk.0.attn_q.weight" };
+                gguf_set_arr_str(meta.get(), "trellis.weight_names", names, 1);
+            }
+            assert(gguf_write_to_file(meta.get(), path.string().c_str(), true));
+
+            common_params split;
+            argv = {"binary_name", "-m", path.string(), "-sm", mode, "-ts", "3,1"};
+            assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), split, LLAMA_EXAMPLE_COMMON));
+            const auto mparams = common_model_params_to_llama(split);
+            assert(mparams.split_mode == expected);
+            assert(mparams.tensor_split[0] == 3.0f && mparams.tensor_split[1] == 1.0f);
+        };
+
+        check_mode("mach1",     0, "tensor", LLAMA_SPLIT_MODE_LAYER);
+        check_mode("qwen35moe", 3, "tensor", LLAMA_SPLIT_MODE_LAYER);
+        check_mode("qwen4exp",  5, "tensor", LLAMA_SPLIT_MODE_LAYER);
+        check_mode("qwen35moe", 0, "tensor", LLAMA_SPLIT_MODE_TENSOR);
+        check_mode("qwen35moe", 3, "none",   LLAMA_SPLIT_MODE_NONE);
+        check_mode("inkling2_loop", 0, "tensor", LLAMA_SPLIT_MODE_LAYER, true);
+        check_mode("inkling2_loop", 0, "tensor", LLAMA_SPLIT_MODE_TENSOR);
+        check_mode("inkling2_loop", 0, "none",   LLAMA_SPLIT_MODE_NONE, true);
+        std::filesystem::remove(path);
+    }
 
     {
         auto parse_shards = [&list_str_to_char](std::vector<std::string> args) {

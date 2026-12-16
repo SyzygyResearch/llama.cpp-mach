@@ -799,6 +799,7 @@ struct llama_hadamard {
 
 // a weight stored as trellis code streams, applied with ggml_trellis_mm (see ggml.h); the codes tensor stands in for the weight in the layer struct
 struct llama_trellis_weight {
+    ggml_tensor * lut       = nullptr; // shared by weights on the same backend
     ggml_tensor * codes     = nullptr;
     ggml_tensor * desc      = nullptr;
     ggml_tensor * gamma     = nullptr;

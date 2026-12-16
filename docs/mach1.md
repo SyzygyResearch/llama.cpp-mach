@@ -70,6 +70,22 @@ Three checks, cheapest first:
    are missing, the fused regions are not engaging and decode will be much
    slower than it should be.
 
+## Checking CUDA prompt throughput
+
+To compare prompt processing on one GPU, use the same checkpoint and prompt
+length while changing only the microbatch size. Several Mach-1 CUDA kernels
+use a different path at 256 tokens per microbatch. A short prompt or a small
+`-ub` can give different results even when generation speed is unchanged.
+
+```sh
+./build/bin/llama-bench -m Mach-1-Additive-35B.mach1.gguf -ngl 99 \
+    -p 512 -n 0 -b 512 -ub 128,256,512 -r 3 -o jsonl -v
+```
+
+Compare `avg_ts` at each `n_ubatch`. Include the JSON lines and the model
+buffer sizes from the startup log when reporting a slowdown. The layer count
+alone does not show which tensors stayed on the CPU.
+
 ## Environment variables
 
 Three are user-relevant:
