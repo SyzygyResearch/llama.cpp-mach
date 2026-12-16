@@ -2096,7 +2096,7 @@ static __device__ __forceinline__ int trellis_lean_gidx(
 }
 
 // the R strips ag .. ag + R - 1 (clamped to the last strip; rows past m are not stored) of matrix M over tiles [b_beg, b_end), x from global or shared memory, scales from shared memory; zo[row] = the row's sum
-template <int KIND, int BITS, int R, int PF, bool BOTH, bool RBS, int TILES, bool LATE, int STRIP_GROUPS, bool DIRECT>
+template <int KIND, int BITS, int R, int PF, bool BOTH, bool RBS, int TILES, bool LATE, int STRIP_GROUPS, bool DIRECT, int PASSES = 0>
 static __device__ __forceinline__ void trellis_lean_strips(
         const uint16_t * codes, const float * gs, const float * rbs, const uint32_t a0, const uint32_t a1,
         const bool colg, const int rbs_g, float * zo, const int m, const int n, const int ag,
@@ -2150,7 +2150,30 @@ static __device__ __forceinline__ void trellis_lean_strips(
     // PF 1: each strip's words for the next tile load as soon as the current ones are unpacked (a whole tile ahead, no extra registers)
     uint32_t vr[R][3];
     const int b0 = b_beg + tl;
-    if (PF == 1 && b0 < b_end) {
+
+    // With four bits per value a 16-value row is exactly one uint2.
+    // Keep up to two passes in registers. Load their packed words while
+    // the preceding kernel rotates the input, then follow the usual dot
+    // product and reduction order. The caller checks alignment and length.
+    constexpr int LOOKAHEAD = PASSES < 2 ? PASSES : 2;
+    uint2 rows[LOOKAHEAD ? LOOKAHEAD*R : 1];
+    if constexpr (PASSES) {
+        // The following rotation can begin loading signs while the packed
+        // codes and activation are still in flight. It waits for the partial
+        // sums before consuming them.
+        ggml_cuda_pdl_lc();
+        static_assert(V1 && BITS == 4 && DIRECT && LATE && PF == 0 && STRIP_GROUPS == 1);
+#pragma unroll
+        for (int k = 0; k < LOOKAHEAD; ++k) {
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const uint32_t tile = min(ag + r, Mb - 1)*Nb + b0 + k*TILES;
+                const uint2 * p = (const uint2 *) codes + (size_t) tile*16 + i;
+                uint2 & row = rows[k*R + r];
+                asm volatile("ld.global.v2.u32 {%0, %1}, [%2];" : "=r"(row.x), "=r"(row.y) : "l"(p));
+            }
+        }
+    } else if (PF == 1 && b0 < b_end) {
 #pragma unroll
         for (int r = 0; r < R; ++r) {
             load(r, b0, vr[r]);
@@ -2165,7 +2188,7 @@ static __device__ __forceinline__ void trellis_lean_strips(
             __syncthreads();
         }
         ggml_cuda_pdl_sync();
-        if constexpr (STRIP_GROUPS == 1) {
+        if constexpr (STRIP_GROUPS == 1 && PASSES == 0) {
             ggml_cuda_pdl_lc();
         }
         if constexpr (!DIRECT) {
@@ -2175,8 +2198,8 @@ static __device__ __forceinline__ void trellis_lean_strips(
         }
     }
 
-    for (int b = b0; b < b_end; b += TILES) {
-        if (PF != 1) {
+    auto accumulate = [&](const int b) {
+        if (PASSES == 0 && PF != 1) {
 #pragma unroll
             for (int r = 0; r < R; ++r) {
                 load(r, b, vr[r]);
@@ -2191,48 +2214,104 @@ static __device__ __forceinline__ void trellis_lean_strips(
         const float4 * x4 = DIRECT ? (const float4 *) (xp + b*16) :
                                      (const float4 *) (tsm + trellis_lean_xoff<BOTH>((b - b_beg)*16));
         const float4 xq[4] = { x4[0], x4[1], x4[2], x4[3] };
-#pragma unroll
-        for (int r = 0; r < R; ++r) {
+        auto unpack = [&](const int r, uint32_t (&u)[3]) {
             // the stream is 16-bit words, most significant bit first, and wraps around the tile
+            if constexpr (PASSES) {
+                const int pass = (b - b0)/TILES;
+                const uint32_t tile = min(ag + r, Mb - 1)*Nb + b;
+                const uint2 row = pass < LOOKAHEAD ? rows[pass*R + r] : __ldg((const uint2 *) codes + (size_t) tile*16 + i);
+                vr[r][0] = row.x;
+                vr[r][1] = row.y;
+                // The final three windows reach into the next row. Wrap
+                // within the 16 lanes that read this tile, including row 15.
+                vr[r][2] = __shfl_sync(0xffffffffu, row.x, (i + 1) % 16, 16);
+            }
             const uint32_t v0 = __byte_perm(vr[r][0], 0, 0x1032);
             const uint32_t v1 = __byte_perm(vr[r][1], 0, 0x1032);
             const uint32_t v2 = __byte_perm(vr[r][2], 0, 0x1032);
-            const uint32_t u[3] = { __funnelshift_l(v1, v0, sh), __funnelshift_l(v2, v1, sh), v2 << sh };
+            u[0] = __funnelshift_l(v1, v0, sh);
+            u[1] = __funnelshift_l(v2, v1, sh);
+            u[2] = v2 << sh;
             if (more) {
                 load(r, b + TILES, vr[r]);
             }
-            float dot = 0.0f;
-            if (V1) {
-                // (st*(a0 << 16)) >> 26 == ((st*a0) & 0xFFFF) >> 10 for any high bits of st, so states are not masked
+        };
+        auto weight = [&](const uint32_t * u, const int j) {
+            // The hash discards the high 16 bits of the state.
+            const uint32_t st  = trellis_lean_state<false>(u, j*BITS);
+            const uint32_t idx = ((st*A0) >> 26) + ((st*A1) >> 26);
+            float w;
+            asm volatile("ld.shared.f32 %0, [%1];" : "=f"(w) : "r"(idx*(BOTH ? 256 : 128) + lsh));
+            return w;
+        };
+
+        // Two strips use the same input vector. Each lane of the paired
+        // FMA accumulates a different row in the original column order.
+#if __CUDA_ARCH__ == GGML_CUDA_CC_BLACKWELL_SM100 && CUDART_VERSION >= 12080
+        if constexpr (V1 && (PASSES || STRIP_GROUPS == 2)) {
+            static_assert(R % 2 == 0 && !RBS);
+#pragma unroll
+            for (int r = 0; r < R; r += 2) {
+                uint32_t u[3], v[3];
+                unpack(r, u);
+                unpack(r + 1, v);
+                float2 dot = make_float2(0.0f, 0.0f);
 #pragma unroll
                 for (int j = 0; j < 16; ++j) {
-                    const uint32_t st  = trellis_lean_state<false>(u, j*BITS);
-                    const uint32_t idx = ((st*A0) >> 26) + ((st*A1) >> 26);
-                    float w;
-                    asm volatile("ld.shared.f32 %0, [%1];" : "=f"(w) : "r"(idx*(BOTH ? 256 : 128) + lsh));
-                    const float4 & xv  = xq[j/4];
-                    dot = fmaf(w, j % 4 == 0 ? xv.x : j % 4 == 1 ? xv.y : j % 4 == 2 ? xv.z : xv.w, dot);
+                    const float4 & xv = xq[j/4];
+                    const float x = j % 4 == 0 ? xv.x : j % 4 == 1 ? xv.y : j % 4 == 2 ? xv.z : xv.w;
+                    const float2 w = make_float2(weight(u, j), weight(v, j));
+                    dot = __ffma2_rn(w, make_float2(x, x), dot);
                 }
-            } else {
-                // __byte_perm(x, lane4, 0x5524) is byte 2 of x times 256 plus lane4: the entry's address in the lane's column (0x5534: byte 3)
+                const int k = b - b_beg + (colg ? 0 : r);
+                acc[r]     = fmaf(gs[k],         dot.x, acc[r]);
+                acc[r + 1] = fmaf(gs[k + !colg], dot.y, acc[r + 1]);
+            }
+        } else
+#endif
+        {
 #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    const uint32_t st = trellis_lean_state<true>(u, j*BITS);
-                    const uint32_t x1 = st*A0;
-                    const uint32_t x2 = st*A1;
-                    const float4 & xv = xq[j];
-                    dot = fmaf(*(const float *) (tsm + __byte_perm(x1, lane4, 0x5524)), xv.x, dot);
-                    dot = fmaf(*(const float *) (tsm + __byte_perm(x1, lane4, 0x5534)), xv.y, dot);
-                    dot = fmaf(*(const float *) (tsm + __byte_perm(x2, lane4, 0x5524)), xv.z, dot);
-                    dot = fmaf(*(const float *) (tsm + __byte_perm(x2, lane4, 0x5534)), xv.w, dot);
+            for (int r = 0; r < R; ++r) {
+                uint32_t u[3];
+                unpack(r, u);
+                float dot = 0.0f;
+                if (V1) {
+#pragma unroll
+                    for (int j = 0; j < 16; ++j) {
+                        const float4 & xv = xq[j/4];
+                        dot = fmaf(weight(u, j), j % 4 == 0 ? xv.x : j % 4 == 1 ? xv.y : j % 4 == 2 ? xv.z : xv.w, dot);
+                    }
+                } else {
+                    // __byte_perm(x, lane4, 0x5524) is byte 2 of x times 256 plus lane4: the entry's address in the lane's column (0x5534: byte 3)
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const uint32_t st = trellis_lean_state<true>(u, j*BITS);
+                        const uint32_t x1 = st*A0;
+                        const uint32_t x2 = st*A1;
+                        const float4 & xv = xq[j];
+                        dot = fmaf(*(const float *) (tsm + __byte_perm(x1, lane4, 0x5524)), xv.x, dot);
+                        dot = fmaf(*(const float *) (tsm + __byte_perm(x1, lane4, 0x5534)), xv.y, dot);
+                        dot = fmaf(*(const float *) (tsm + __byte_perm(x2, lane4, 0x5524)), xv.z, dot);
+                        dot = fmaf(*(const float *) (tsm + __byte_perm(x2, lane4, 0x5534)), xv.w, dot);
+                    }
                 }
+                const int a = min(ag + r, Mb - 1);
+                float f = gs[(b - b_beg) + (colg ? 0 : r)];
+                if (RBS) {
+                    f *= rbs[(int64_t) (a*16 + i)*rbs_g + gi];
+                }
+                acc[r] = fmaf(f, dot, acc[r]);
             }
-            const int a = min(ag + r, Mb - 1);
-            float f = gs[(b - b_beg) + (colg ? 0 : r)];
-            if (RBS) {
-                f *= rbs[(int64_t) (a*16 + i)*rbs_g + gi];
-            }
-            acc[r] = fmaf(f, dot, acc[r]);
+        }
+    };
+    if constexpr (PASSES) {
+#pragma unroll
+        for (int k = 0; k < PASSES; ++k) {
+            accumulate(b0 + k*TILES);
+        }
+    } else {
+        for (int b = b0; b < b_end; b += TILES) {
+            accumulate(b);
         }
     }
 
@@ -2342,6 +2421,14 @@ static __global__ void __launch_bounds__(NT*STRIP_GROUPS, (STRIP_GROUPS == 2 ? 2
 #    else
     constexpr bool LATE   = false;
 #    endif
+#endif
+
+    // Use the existing split size and thread count. Only the load
+    // schedule changes for complete two- and three-pass dense slices.
+#if __CUDA_ARCH__ == GGML_CUDA_CC_BLACKWELL_SM100
+    constexpr int PASSES = !BOTH && !RBS && NT == 256 ? (GRP && R == 4 ? 3 : !GRP && R == 2 ? 2 : 0) : 0;
+#else
+    constexpr int PASSES = 0;
 #endif
 
     // The output rotation can prefetch signs and scales for the same
@@ -2496,7 +2583,9 @@ static __global__ void __launch_bounds__(NT*STRIP_GROUPS, (STRIP_GROUPS == 2 ? 2
         }
 
         // prefetch the first tile of each strip (its first and last word: its one or two 128-byte lines) into L1 before the PDL wait
-        if (fast && (!LATE || SINGLE)) {
+        const bool preload = PASSES && !ids && kind == H && bits == 4 && b_end - b_beg == PASSES*(NT/16) &&
+                             (uintptr_t) M.codes % alignof(uint2) == 0;
+        if (fast && (!LATE || SINGLE) && !preload) {
             const int b0 = b_beg + ((int) threadIdx.x - sub*NT)/16;
             const int i  = threadIdx.x % 16;
             if (b0 < b_end && (i == 0 || i == 15)) {
@@ -2510,7 +2599,7 @@ static __global__ void __launch_bounds__(NT*STRIP_GROUPS, (STRIP_GROUPS == 2 ? 2
         }
 
         // PDL: the inputs (xr) come from the kernel before this one; tables, descriptors and ids do not
-        if (LATE ? !fast : !synced) {
+        if (!preload && (LATE ? !fast : !synced)) {
             ggml_cuda_pdl_sync();
             if constexpr (STRIP_GROUPS == 1) {
                 ggml_cuda_pdl_lc();
@@ -2529,7 +2618,7 @@ static __global__ void __launch_bounds__(NT*STRIP_GROUPS, (STRIP_GROUPS == 2 ? 2
                 gs[k] = __half2float(M.gamma[trellis_lean_gidx(M.colg, Mb, Nb, ag0, b_beg, k)]);
             }
         }
-        if (!LATE || !fast) {
+        if (!preload && (!LATE || !fast)) {
             if constexpr (!DIRECT) {
                 trellis_lean_stage_x_wait();
             }
@@ -2544,7 +2633,16 @@ static __global__ void __launch_bounds__(NT*STRIP_GROUPS, (STRIP_GROUPS == 2 ? 2
             case H*16 +  1: TRELLIS_LEAN(H,  1); break;
             case H*16 +  2: TRELLIS_LEAN(H,  2); break;
             case H*16 +  3: TRELLIS_LEAN(H,  3); break;
-            case H*16 +  4: TRELLIS_LEAN(H,  4); break;
+            case H*16 +  4:
+                if constexpr (PASSES) {
+                    if (preload) {
+                        trellis_lean_strips<H, 4, R, 0, false, false, NT/16, true, 1, true, PASSES>(
+                            M.codes, gs, nullptr, M.a0, M.a1, M.colg, 0, zo, m, n, g*R, b_beg, b_end, red, 0.0f, xp);
+                        break;
+                    }
+                }
+                TRELLIS_LEAN(H, 4);
+                break;
             case C*16 +  2: if constexpr (BOTH) { TRELLIS_LEAN(C,  2); } break;
             case C*16 +  3: if constexpr (BOTH) { TRELLIS_LEAN(C,  3); } break;
             case C*16 +  4: if constexpr (BOTH) { TRELLIS_LEAN(C,  4); } break;

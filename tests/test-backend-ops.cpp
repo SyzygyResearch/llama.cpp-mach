@@ -14754,7 +14754,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_trellis_moe_chain(9, 4, -1));
     // Hopper single-token dispatch. The last three-strip expert block has one padded strip.
     test_cases.emplace_back(new test_trellis_mm(2288, 1152, 1, 18, 8, 1, false, 384, 16));
-    test_cases.emplace_back(new test_trellis_mm(2304, 3072, 1, 0, 1, 1, true, 3072, 768, 3));
+    // Four-bit dense decode and its narrower fallback, including an odd
+    // number of strips with column scales and a partial final row group.
+    for (int cfg : { 2, 3 }) {
+        test_cases.emplace_back(new test_trellis_mm(2304, 3072, 1, 0, 1, 1, true, 3072, 768, cfg));
+        test_cases.emplace_back(new test_trellis_mm(2288, 3072, 1, 0, 1, 1, true, 3072, 16, cfg, 0, true, true));
+    }
     test_cases.emplace_back(new test_trellis_projection(3, false));
     test_cases.emplace_back(new test_trellis_projection(3, true));
     test_cases.emplace_back(new test_trellis_projection(8, true));
