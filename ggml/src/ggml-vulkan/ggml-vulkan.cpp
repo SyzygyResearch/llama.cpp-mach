@@ -2173,6 +2173,10 @@ static void ggml_vk_conv_halo_cm1_tile(uint32_t bs_k, uint32_t nt, uint32_t fn, 
 
 static constexpr uint32_t matmul_fp16_vector_width = 8;
 
+static uint32_t ggml_vk_trellis_max_rot(const vk_device & device) {
+    return std::min(6144u, device->properties.limits.maxComputeSharedMemorySize / 4u);
+}
+
 void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     VK_LOG_DEBUG("ggml_vk_load_shaders(" << device->name << ")");
 
@@ -4438,6 +4442,14 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_rwkv_wkv6_f32, "rwkv_wkv6_f32", rwkv_wkv6_f32_len, rwkv_wkv6_f32_data, "main", 7, sizeof(vk_op_rwkv_wkv6_push_constants), {1, 1, 1}, {device->subgroup_size}, 1);
 
     ggml_vk_create_pipeline(device, device->pipeline_rwkv_wkv7_f32, "rwkv_wkv7_f32", rwkv_wkv7_f32_len, rwkv_wkv7_f32_data, "main", 8, sizeof(vk_op_rwkv_wkv7_push_constants), {1, 1, 1}, {device->subgroup_size}, 1);
+
+    // Trellis only requires 16-bit storage. Use float32 for the transforms and dot products.
+    const uint32_t trellis_max_rot = ggml_vk_trellis_max_rot(device);
+    ggml_vk_create_pipeline(device, device->pipeline_trellis_in_f32, "trellis_in_f32", trellis_in_f32_len, trellis_in_f32_data, "main", 6, sizeof(vk_op_trellis_mm_push_constants), {1, 1, 1}, {trellis_max_rot}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_trellis_out_f32, "trellis_out_f32", trellis_out_f32_len, trellis_out_f32_data, "main", 7, sizeof(vk_op_trellis_mm_push_constants), {1, 1, 1}, {trellis_max_rot}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_trellis_mm_f32, "trellis_mm_f32", trellis_mm_f32_len, trellis_mm_f32_data, "main", 7, sizeof(vk_op_trellis_mm_push_constants), {1, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_trellis_mm_split_f32, "trellis_mm_split_f32", trellis_mm_split_f32_len, trellis_mm_split_f32_data, "main", 8, sizeof(vk_op_trellis_mm_push_constants), {1, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_trellis_get_rows_f32, "trellis_get_rows_f32", trellis_get_rows_f32_len, trellis_get_rows_f32_data, "main", 8, sizeof(vk_op_trellis_get_rows_push_constants), {1, 1, 1}, {trellis_max_rot}, 1);
 
     ggml_vk_create_pipeline(device, device->pipeline_mach1_embed_rows_f32, "mach1_embed_rows_f32", mach1_embed_rows_f32_len, mach1_embed_rows_f32_data, "main", 5, sizeof(vk_op_mach1_embed_push_constants), {1, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_mach1_ne_mm_f32, "mach1_ne_mm_f32", mach1_ne_mm_f32_len, mach1_ne_mm_f32_data, "main", 5, sizeof(vk_op_mach1_ne_mm_push_constants), {1, 1, 1}, {}, 1);
@@ -12311,6 +12323,118 @@ static vk_subbuffer ggml_vk_mach1_scratch(ggml_backend_vk_context * ctx, vk_cont
     return scr;
 }
 
+// Reuse the Mach scratch allocator for rotated activations and partial results.
+// Split large prompt batches instead of allocating space for every expert slot.
+static constexpr size_t trellis_scratch_limit = 64u * 1024 * 1024;
+
+// Large expert code streams can span two storage buffer descriptors.
+// Split on a device-aligned 16-bit word. Both views share the packed allocation.
+static uint64_t ggml_vk_trellis_code_range(const vk_device & device) {
+    const auto & limits = device->properties.limits;
+    const uint64_t align = std::max<uint64_t>(sizeof(uint16_t), limits.minStorageBufferOffsetAlignment);
+    return limits.maxStorageBufferRange / align * align;
+}
+
+static uint32_t ggml_vk_trellis_groups(uint32_t n, uint32_t rot) {
+    return rot == 1 ? (n + 127)/128 : n/rot;
+}
+
+static void ggml_vk_trellis_mm(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
+    const ggml_tensor * x   = dst->src[6];
+    const ggml_tensor * ids = dst->src[7];
+    const ggml_tensor * rbs = dst->src[8];
+    const ggml_tensor * io  = dst->src[9];
+
+    const uint32_t n       = (uint32_t) x->ne[0];
+    const uint32_t m       = (uint32_t) ggml_get_op_params_i32(dst, 0);
+    const uint32_t n_part  = (uint32_t) ggml_get_op_params_i32(dst, 1);
+    const uint32_t rot_in  = (uint32_t) ggml_get_op_params_i32(dst, 2);
+    const uint32_t rot_out = (uint32_t) ggml_get_op_params_i32(dst, 3);
+    const uint32_t n_slots = (uint32_t) (dst->ne[1]*dst->ne[2]);
+    const size_t slot_size = (size_t) (n + m)*n_part*sizeof(float);
+    const uint32_t batch   = std::min({ n_slots, ctx->device->properties.limits.maxComputeWorkGroupCount[2],
+                                         (uint32_t) (trellis_scratch_limit/slot_size) });
+    const uint32_t n_batch = (n_slots + batch - 1)/batch;
+
+    const vk_subbuffer codes = ggml_vk_tensor_subbuffer(ctx, dst->src[0]);
+    const bool split = codes.size > ctx->device->properties.limits.maxStorageBufferRange;
+    vk_pipeline & mm = split ? ctx->device->pipeline_trellis_mm_split_f32 : ctx->device->pipeline_trellis_mm_f32;
+
+    ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_trellis_in_f32,  n_batch);
+    ggml_pipeline_request_descriptor_sets(ctx, mm, n_batch);
+    ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_trellis_out_f32, n_batch);
+
+    const vk_subbuffer scr   = ggml_vk_mach1_scratch(ctx, subctx, batch*slot_size);
+    const vk_subbuffer desc  = ggml_vk_tensor_subbuffer(ctx, dst->src[1]);
+    const vk_subbuffer gamma = ggml_vk_tensor_subbuffer(ctx, dst->src[2]);
+    const vk_subbuffer signs = ggml_vk_tensor_subbuffer(ctx, dst->src[3]);
+    const vk_subbuffer scale = ggml_vk_tensor_subbuffer(ctx, dst->src[4]);
+    const vk_subbuffer lut   = ggml_vk_tensor_subbuffer(ctx, dst->src[5]);
+    const vk_subbuffer x_buf = ggml_vk_tensor_subbuffer(ctx, x, true);
+    const vk_subbuffer y_buf = ggml_vk_tensor_subbuffer(ctx, dst);
+    const vk_subbuffer id_buf  = ids ? ggml_vk_tensor_subbuffer(ctx, ids, true) : desc;
+    const vk_subbuffer rbs_buf = rbs ? ggml_vk_tensor_subbuffer(ctx, rbs) : scale;
+    const vk_subbuffer io_buf  = io  ? ggml_vk_tensor_subbuffer(ctx, io)  : scale;
+
+    vk_op_trellis_mm_push_constants pc = {
+        n, m, n_part, (uint32_t) dst->ne[1], (uint32_t) x->ne[1],
+        ids ? (uint32_t) (ids->nb[0]/sizeof(int32_t)) : 0,
+        ids ? (uint32_t) (ids->nb[1]/sizeof(int32_t)) : 0,
+        ids ? get_misalign_bytes(ctx, ids)/4 : 0,
+        (uint32_t) (x->nb[1]/sizeof(float)), (uint32_t) (x->nb[2]/sizeof(float)), get_misalign_bytes(ctx, x)/4,
+        io != nullptr, rbs ? (uint32_t) rbs->ne[0] : 0,
+        0, n*n_part*batch, 0,
+    };
+
+    for (uint32_t first = 0; first < n_slots; first += batch) {
+        const uint32_t slots = std::min(batch, n_slots - first);
+        if (first != 0) {
+            ggml_vk_sync_buffers(ctx, subctx);
+        }
+        pc.first = first;
+        pc.rot = rot_in;
+        ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_trellis_in_f32, {
+            desc, id_buf, scr, signs, io_buf, x_buf,
+        }, pc, { ggml_vk_trellis_groups(n, rot_in), n_part, slots });
+        ggml_vk_sync_buffers(ctx, subctx);
+
+        if (split) {
+            const uint64_t cut = ggml_vk_trellis_code_range(ctx->device);
+            const vk_subbuffer lo = { codes.buffer, codes.offset,       cut };
+            const vk_subbuffer hi = { codes.buffer, codes.offset + cut, codes.size - cut };
+            ggml_vk_dispatch_pipeline(ctx, subctx, mm, {
+                desc, id_buf, scr, lo, lut, gamma, rbs_buf, hi,
+            }, pc, { m/16, n_part, slots });
+        } else {
+            ggml_vk_dispatch_pipeline(ctx, subctx, mm, {
+                desc, id_buf, scr, codes, lut, gamma, rbs_buf,
+            }, pc, { m/16, n_part, slots });
+        }
+        ggml_vk_sync_buffers(ctx, subctx);
+
+        pc.rot = rot_out;
+        ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_trellis_out_f32, {
+            desc, id_buf, scr, signs, io_buf, scale, y_buf,
+        }, pc, { ggml_vk_trellis_groups(m, rot_out), n_part, slots });
+    }
+}
+
+static void ggml_vk_trellis_get_rows(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
+    const ggml_tensor * ids = dst->src[6];
+    const uint32_t n        = (uint32_t) ggml_get_op_params_i32(dst, 0);
+    const uint32_t chunk    = (uint32_t) ggml_get_op_params_i32(dst, 1);
+    const vk_op_trellis_get_rows_push_constants pc = {
+        n, chunk, (uint32_t) (ids->nb[0]/sizeof(int32_t)), get_misalign_bytes(ctx, ids)/4,
+    };
+    ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_trellis_get_rows_f32, 1);
+    ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_trellis_get_rows_f32, {
+        ggml_vk_tensor_subbuffer(ctx, dst->src[0]), ggml_vk_tensor_subbuffer(ctx, dst->src[1]),
+        ggml_vk_tensor_subbuffer(ctx, dst->src[2]), ggml_vk_tensor_subbuffer(ctx, dst->src[3]),
+        ggml_vk_tensor_subbuffer(ctx, dst->src[4]), ggml_vk_tensor_subbuffer(ctx, dst->src[5]),
+        ggml_vk_tensor_subbuffer(ctx, ids, true),   ggml_vk_tensor_subbuffer(ctx, dst),
+    }, pc, { n/chunk, (uint32_t) ids->ne[0], 1 });
+}
+
 // Expert matmul: group the (slot, token) pairs by expert, u = H(su*x), trellis walk, y = sv*H(v).
 // Scratch layout: int tables [4*n_groups + P], then f32 u [P, n] and v [P, m].
 void ggml_vk_mach1_exp_mm(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
@@ -15566,6 +15690,16 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         break;
 
+    case GGML_OP_TRELLIS_MM:
+        ggml_vk_trellis_mm(ctx, compute_ctx, node);
+
+        break;
+
+    case GGML_OP_TRELLIS_GET_ROWS:
+        ggml_vk_trellis_get_rows(ctx, compute_ctx, node);
+
+        break;
+
     case GGML_OP_MACH1_EMBED_ROWS:
         ggml_vk_mach1_embed_rows(ctx, compute_ctx, node);
 
@@ -18454,7 +18588,11 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
     const bool non_compute = ggml_op_is_empty(op->op);
     for (int i = 0; i < GGML_MAX_SRC; i++) {
         if (op->src[i] && !non_compute && !tensor_size_supported(ggml_nbytes(op->src[i]))) {
-            return false;
+            // TRELLIS_MM can bind its code stream in two ranges. The allocation
+            // must still fit in one buffer. Check both ranges below.
+            if (i != 0 || op->op != GGML_OP_TRELLIS_MM || ggml_nbytes(op->src[i]) > device->max_buffer_size) {
+                return false;
+            }
         }
     }
     if (!non_compute && !tensor_size_supported(ggml_nbytes(op))) {
@@ -18991,6 +19129,53 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
         case GGML_OP_RWKV_WKV6:
         case GGML_OP_RWKV_WKV7:
             return true; // all inputs are contiguous, see ggml.c
+        case GGML_OP_TRELLIS_MM:
+        case GGML_OP_TRELLIS_GET_ROWS:
+            {
+                const auto & limits = device->properties.limits;
+                const uint64_t code_limit = limits.maxStorageBufferRange +
+                    (op->op == GGML_OP_TRELLIS_MM ? ggml_vk_trellis_code_range(device) : 0);
+                // The model loader probes each packed weight alone before building the graph.
+                if (!op->src[1]) {
+                    return ggml_nbytes(op->src[0]) <= code_limit;
+                }
+                if (ggml_nbytes(op) > limits.maxStorageBufferRange) {
+                    return false;
+                }
+                for (int i = 0; i < GGML_MAX_SRC; ++i) {
+                    const ggml_tensor * src = op->src[i];
+                    if (!src) {
+                        continue;
+                    }
+                    const bool strided = i == 6 || i == 7;
+                    const size_t offset = src->view_offs % limits.minStorageBufferOffsetAlignment;
+                    const uint64_t range = i == 0 ? code_limit : limits.maxStorageBufferRange;
+                    if ((!strided && offset != 0) || ggml_nbytes(src) + offset > range) {
+                        return false;
+                    }
+                }
+
+                const uint32_t max_rot = ggml_vk_trellis_max_rot(device);
+                if (op->op == GGML_OP_TRELLIS_GET_ROWS) {
+                    const uint32_t chunk = (uint32_t) ggml_get_op_params_i32(op, 1);
+                    return chunk >= 16 && chunk <= max_rot &&
+                           op->ne[0]/chunk <= limits.maxComputeWorkGroupCount[0] &&
+                           op->ne[1] <= limits.maxComputeWorkGroupCount[1];
+                }
+
+                const ggml_tensor * x  = op->src[6];
+                const uint32_t n       = (uint32_t) x->ne[0];
+                const uint32_t m       = (uint32_t) ggml_get_op_params_i32(op, 0);
+                const uint32_t n_part  = (uint32_t) ggml_get_op_params_i32(op, 1);
+                const uint32_t rot_in  = (uint32_t) ggml_get_op_params_i32(op, 2);
+                const uint32_t rot_out = (uint32_t) ggml_get_op_params_i32(op, 3);
+                return x->nb[0] == sizeof(float) && rot_in <= max_rot && rot_out <= max_rot &&
+                       (uint64_t) m*n <= UINT32_MAX &&
+                       (uint64_t) (n + m)*n_part*sizeof(float) <= trellis_scratch_limit &&
+                       ggml_vk_trellis_groups(n, rot_in) <= limits.maxComputeWorkGroupCount[0] &&
+                       ggml_vk_trellis_groups(m, rot_out) <= limits.maxComputeWorkGroupCount[0] &&
+                       m/16 <= limits.maxComputeWorkGroupCount[0] && n_part <= limits.maxComputeWorkGroupCount[1];
+            }
         case GGML_OP_MACH1_NE_MM:
         case GGML_OP_MACH1_EMBED_ROWS:
         case GGML_OP_MACH1_EXP_MM:

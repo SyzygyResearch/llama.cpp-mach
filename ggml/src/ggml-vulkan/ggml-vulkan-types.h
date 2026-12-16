@@ -1052,6 +1052,11 @@ struct vk_device_struct {
     vk_pipeline pipeline_pool2d_subgroup_f32;
     vk_pipeline pipeline_rwkv_wkv6_f32;
     vk_pipeline pipeline_rwkv_wkv7_f32;
+    vk_pipeline pipeline_trellis_in_f32;
+    vk_pipeline pipeline_trellis_out_f32;
+    vk_pipeline pipeline_trellis_mm_f32;
+    vk_pipeline pipeline_trellis_mm_split_f32;
+    vk_pipeline pipeline_trellis_get_rows_f32;
     vk_pipeline pipeline_mach1_embed_rows_f32;
     vk_pipeline pipeline_mach1_ne_mm_f32;
     vk_pipeline pipeline_mach1_exp_group_f32;

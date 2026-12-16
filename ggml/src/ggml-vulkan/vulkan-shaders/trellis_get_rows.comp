@@ -1,0 +1,51 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+layout(local_size_x = 128) in;
+layout(push_constant) uniform Parameters {
+    uint n, chunk, ids_s0, ids_off;
+};
+layout(binding = 0) readonly buffer Codes { uint16_t codes[]; };
+layout(binding = 1) readonly buffer Rows  { uvec2 rows[]; };
+layout(binding = 2) readonly buffer Desc  { uint desc[]; };
+layout(binding = 3) readonly buffer Scale { uint16_t scale[]; };
+layout(binding = 4) readonly buffer Signs { uint16_t signs[]; };
+layout(binding = 5) readonly buffer Lut   { uint16_t lut[]; };
+layout(binding = 6) readonly buffer Ids   { uint ids[]; };
+layout(binding = 7) writeonly buffer Dst  { float dst[]; };
+
+#include "trellis_decode.glsl"
+#include "trellis_rot.glsl"
+
+// One workgroup computes one output chunk of an embedding row. Apply
+// the inverse cosine transform across chunks before the local Hadamard.
+void main() {
+    uint j = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+    uint v = ids[ids_off + t*ids_s0];
+    uvec2 row = rows[v];
+    uint d = 8u*row.y;
+    uint bits = desc[d+1u];
+    uint words = chunk*bits/16u;
+    uint count = n/chunk;
+    float sc = unpackHalf2x16(uint(scale[v])).x;
+
+    for (uint i = gl_LocalInvocationID.x; i < chunk; i += gl_WorkGroupSize.x) {
+        float value = 0.0;
+        for (uint k = 0u; k < count; ++k) {
+            uint s = trellis_state(row.x + k*words, words, i*bits);
+            uint l = desc[d+3u] + trellis_hash(s, desc[d+4u], desc[d+5u]);
+            float hat = unpackHalf2x16(uint(lut[l])).x*sc;
+            float angle = 3.141592653589793*float(k)*(float(j) + 0.5)/float(count);
+            float basis = sqrt((k == 0u ? 1.0 : 2.0)/float(count))*cos(angle);
+            value += hat*basis;
+        }
+        tile[i] = value;
+    }
+    trellis_fwht(chunk, chunk);
+    for (uint i = gl_LocalInvocationID.x; i < chunk; i += gl_WorkGroupSize.x) {
+        uint c = j*chunk + i;
+        dst[t*n + c] = tile[i]*inversesqrt(float(chunk))*trellis_sign(c);
+    }
+}
