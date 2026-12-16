@@ -458,7 +458,8 @@ llama_model * llama_model_create(llama_model_loader & ml, const llama_model_para
         model->arch = arch;
         if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
             delete model;
-            throw std::runtime_error("LLAMA_SPLIT_MODE_TENSOR not implemented for mach1 codec weights");
+            throw std::runtime_error("Mach weights require whole layers. Use LLAMA_SPLIT_MODE_LAYER "
+                                     "(-sm layer) with tensor_split (-ts) for multi-GPU placement");
         }
         return model;
     }

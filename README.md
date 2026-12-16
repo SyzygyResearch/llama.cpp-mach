@@ -96,6 +96,18 @@ The multimodal variant pairs the same language GGUF with a projector file — ge
 - Speculative decoding works with Inkling-2-Mini's DSpark drafter: export it as in [docs/speculative.md](docs/speculative.md#dspark-draft-dspark), then add `-md Inkling-2-Mini-DSpark.gguf --spec-type draft-dspark --spec-draft-n-max 3`.
 - Sample at temperature 1.0. The chat template is stored in the GGUF.
 
+## Multi-GPU placement
+
+Use `-sm layer -ts 3,1` to assign about three quarters of the offloaded layers
+to the first GPU and the rest to the second. Each layer's packed weights and
+KV cache stay together, so the split is rounded to whole layers. Leave out
+`-ts` to split by available device memory.
+
+Mach-1 and Mach-2 do not support tensor parallelism. If you request
+`-sm tensor`, the CLI and server warn and use layer splitting while keeping
+your `-ts` proportions. With the library or `llama-bench`, select layer
+splitting explicitly.
+
 ## Notes
 
 - Mach-1, Mach-2 and Majorana-1 checkpoints need these builds — stock llama.cpp cannot load them, and `llama-quantize` refuses them by design (the weights are already packed code streams).

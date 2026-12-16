@@ -1233,6 +1233,11 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
     // same key as llama_model_chat_template(model, nullptr)
     info.has_chat_tmpl = gguf_find_key(gguf_ctx.get(), "tokenizer.chat_template") >= 0;
 
+    // Mach GGUFs can retain their base architecture. Match llama_model_loader.
+    const int64_t mach1_version = gguf_find_key(gguf_ctx.get(), "mach1.format_version");
+    info.has_mach1_codec = arch == "mach1" ||
+        (mach1_version >= 0 && gguf_get_kv_type(gguf_ctx.get(), mach1_version) == GGUF_TYPE_UINT32);
+
     return info;
 }
 
@@ -1727,6 +1732,15 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.check_tensors   = params.check_tensors;
     mparams.use_extra_bufts = !params.no_extra_bufts;
     mparams.no_host         = params.no_host;
+
+    // Resolve this before fitting memory and selecting devices. The packed code
+    // streams and their side tensors have to stay together on the same device.
+    if (mparams.split_mode == LLAMA_SPLIT_MODE_TENSOR && !params.model.path.empty() &&
+            common_get_gguf_info(params.model.path).has_mach1_codec) {
+        LOG_WRN("Mach weights do not support --split-mode tensor. Using --split-mode layer with the requested "
+                "--tensor-split proportions. Whole layers and their KV cache must fit on each device.\n");
+        mparams.split_mode = LLAMA_SPLIT_MODE_LAYER;
+    }
 
     if (params.kv_overrides.empty()) {
         mparams.kv_overrides = NULL;
