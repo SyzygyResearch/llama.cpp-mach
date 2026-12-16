@@ -98,15 +98,20 @@ The multimodal variant pairs the same language GGUF with a projector file — ge
 
 ## Multi-GPU placement
 
-Use `-sm layer -ts 3,1` to assign about three quarters of the offloaded layers
-to the first GPU and the rest to the second. Each layer's packed weights and
-KV cache stay together, so the split is rounded to whole layers. Leave out
-`-ts` to split by available device memory.
+Use `-sm layer` to split packed models across GPUs. For example, `-ts 3,1`
+assigns about three quarters of the offloaded layers to the first device.
+Omit `-ts` to split by available device memory. Check each device's
+`model buffer size` at startup. Layers can have different sizes.
 
-Mach-1 and Mach-2 do not support tensor parallelism. If you request
-`-sm tensor`, the CLI and server warn and use layer splitting while keeping
-your `-ts` proportions. With the library or `llama-bench`, select layer
-splitting explicitly.
+The CLI and server warn and use layer splitting if you request `-sm tensor`
+with Mach-1, Mach-2 or Majorana-1. They keep your `-ts` proportions. With
+the library or `llama-bench`, select layer splitting explicitly.
+
+For a fully offloaded Majorana-1 model, the split counts 24 distinct layers
+and the output. Each pass keeps its own KV cache on the device holding the
+layer's weights. The weights stay packed. Each device that runs
+packed projections loads one 2,544-byte lookup table.
+Partial offload still counts logical layers for `-ngl`.
 
 ## Notes
 

@@ -269,11 +269,16 @@ static void test(void) {
     {
         const auto path = std::filesystem::temp_directory_path() /
             ("test-mach-split-" + std::to_string(std::random_device{}()) + ".gguf");
-        auto check_mode = [&](const char * arch, uint32_t version, const char * mode, llama_split_mode expected) {
+        auto check_mode = [&](const char * arch, uint32_t version, const char * mode,
+                              llama_split_mode expected, bool trellis = false) {
             gguf_context_ptr meta(gguf_init_empty());
             gguf_set_val_str(meta.get(), "general.architecture", arch);
             if (version) {
                 gguf_set_val_u32(meta.get(), "mach1.format_version", version);
+            }
+            if (trellis) {
+                const char * names[] = { "blk.0.attn_q.weight" };
+                gguf_set_arr_str(meta.get(), "trellis.weight_names", names, 1);
             }
             assert(gguf_write_to_file(meta.get(), path.string().c_str(), true));
 
@@ -290,6 +295,9 @@ static void test(void) {
         check_mode("qwen4exp",  5, "tensor", LLAMA_SPLIT_MODE_LAYER);
         check_mode("qwen35moe", 0, "tensor", LLAMA_SPLIT_MODE_TENSOR);
         check_mode("qwen35moe", 3, "none",   LLAMA_SPLIT_MODE_NONE);
+        check_mode("inkling2_loop", 0, "tensor", LLAMA_SPLIT_MODE_LAYER, true);
+        check_mode("inkling2_loop", 0, "tensor", LLAMA_SPLIT_MODE_TENSOR);
+        check_mode("inkling2_loop", 0, "none",   LLAMA_SPLIT_MODE_NONE, true);
         std::filesystem::remove(path);
     }
 

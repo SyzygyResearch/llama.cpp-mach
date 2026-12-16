@@ -1995,15 +1995,25 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         splits[i] = split_sum != 0.0f ? splits[i] / split_sum : float(i + 1) / n_devices();
     }
 
-    const int i_gpu_start = std::max(n_layer_all + 1 - n_gpu_layers, 0);
-    const int act_gpu_layers = devices.empty() ? 0 : std::min(n_gpu_layers, n_layer_all + 1);
+    // A fully offloaded loop shares packed weights across passes. Split the
+    // physical layers and place every cache slot with the weights it uses.
+    // Partial offload keeps the existing -ngl count in logical layers.
+    const bool full_split = split_mode == LLAMA_SPLIT_MODE_LAYER && n_devices() > 1 && n_gpu_layers > n_layer_all;
+    const auto * loop = full_split && !trellis.rot.empty() ? dynamic_cast<const llama_model_inkling2_loop *>(this) : nullptr;
+    const int n_split_layers = loop ? loop->n_layer_phys() : n_layer_all;
+    const int i_gpu_start = std::max(n_split_layers + 1 - n_gpu_layers, 0);
+    const int act_gpu_layers = devices.empty() ? 0 : std::min(n_gpu_layers, n_split_layers + 1);
     auto get_layer_buft_list = [&](int il) -> llama_model::impl::layer_dev {
         const bool is_swa = il < n_layer_all && hparams.is_swa(il);
-        if (il < i_gpu_start || (il - i_gpu_start) >= act_gpu_layers) {
+        int layer = il;
+        if (loop) {
+            layer = il == n_layer_all ? n_split_layers : loop->layer_phys(il);
+        }
+        if (layer < i_gpu_start || (layer - i_gpu_start) >= act_gpu_layers) {
             LLAMA_LOG_DEBUG("load_tensors: layer %3d assigned to device %s, is_swa = %d\n", il, ggml_backend_dev_name(cpu_dev), is_swa);
             return {cpu_dev, &pimpl->cpu_buft_list};
         }
-        const int layer_gpu = std::upper_bound(splits.begin(), splits.begin() + n_devices(), float(il - i_gpu_start)/act_gpu_layers) - splits.begin();
+        const int layer_gpu = std::upper_bound(splits.begin(), splits.begin() + n_devices(), float(layer - i_gpu_start)/act_gpu_layers) - splits.begin();
         auto * dev = devices.at(layer_gpu).dev;
         LLAMA_LOG_DEBUG("load_tensors: layer %3d assigned to device %s, is_swa = %d\n", il, ggml_backend_dev_name(dev), is_swa);
         return {dev, &pimpl->gpu_buft_list.at(dev)};
@@ -2754,11 +2764,23 @@ ggml_tensor * llama_model_base::create_tensor_trellis(llama_model_loader & ml, c
         }
     }
 
+    // The lookup table is stored once in the GGUF, under the output layer.
+    // CUDA needs all weight inputs to a projection on the same device.
+    // TENSOR_DUPLICATED reuses an existing table in the target buffer type.
+    ggml_tensor * lut = trellis.lut;
+    if (buft_list_layer && buft_list_layer != pimpl->dev_output.buft_list) {
+        const LLM_TN_IMPL tn_lut(tn.arch, LLM_TENSOR_OUTPUT, "trellis_lut", -1, tn.xid);
+        const int64_t * shape = trellis.lut->ne;
+        lut = ml.create_tensor(hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, buft_list_layer,
+                nullptr, tn_lut, {shape[0], shape[1], shape[2], shape[3]}, llama_model_loader::TENSOR_DUPLICATED);
+    }
+
     const int64_t n       = ne.begin()[0];
     const int64_t m_all   = ne.size() > 1 ? ne.begin()[1] : 1;
     const int64_t n_exp   = ne.size() > 2 ? ne.begin()[2] : 1;
     auto load_weight = [&](const std::string & sfx, int64_t m_rows) {
         llama_trellis_weight w;
+        w.lut       = lut;
         w.codes     = load(tn.tensor, "trellis_codes" + sfx,     tn.bid, true);
         w.desc      = load(tn.tensor, "trellis_desc" + sfx,      tn.bid, true);
         w.gamma     = load(tn.tensor, "trellis_gamma" + sfx,     tn.bid, true);
