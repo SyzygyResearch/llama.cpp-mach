@@ -124,6 +124,7 @@ jobs:
           set /A NINJA_JOBS=%NUMBER_OF_PROCESSORS%-1
           cmake --build build --config Release -j %NINJA_JOBS%
       - name: Check the baseline x64 CPU backend
+        timeout-minutes: 5
         shell: pwsh
         run: ./.github/scripts/check-windows-cpu.ps1
       - name: Pack
@@ -164,6 +165,7 @@ jobs:
           set /A NINJA_JOBS=%NUMBER_OF_PROCESSORS%-1
           cmake --build build --config Release -j %NINJA_JOBS%
       - name: Check the baseline x64 CPU backend
+        timeout-minutes: 5
         shell: pwsh
         run: ./.github/scripts/check-windows-cpu.ps1
       - name: Pack
