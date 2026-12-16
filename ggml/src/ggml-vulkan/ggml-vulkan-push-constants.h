@@ -777,6 +777,18 @@ struct vk_op_rwkv_wkv7_push_constants {
     uint32_t H;
 };
 
+struct vk_op_trellis_mm_push_constants {
+    uint32_t n, m, n_part, n_used, n_x;
+    uint32_t ids_s0, ids_s1, ids_off;
+    uint32_t x_s1, x_s2, x_off;
+    uint32_t has_io, rbs_g;
+    uint32_t first, z_off, rot;
+};
+
+struct vk_op_trellis_get_rows_push_constants {
+    uint32_t n, chunk, ids_s0, ids_off;
+};
+
 // MACH1 codec ops: field order matches the push blocks of the mach1_* shaders
 struct vk_op_mach1_embed_push_constants {
     uint32_t n_embd, ng, grp, n_tokens, row_bytes;
