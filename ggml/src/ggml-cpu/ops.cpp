@@ -12968,29 +12968,70 @@ static inline uint32_t trellis_vhash(uint32_t s, uint32_t a0, uint32_t a1) {
 }
 
 // one decode loop per kind, so the per-state branch and the descriptor loads
-// leave the inner loop. States whose window ends strictly inside the tile read
-// two in-range words with no wrap test; only the last few take trellis_state.
+// leave the inner loop. ft is the matrix's LUT already widened to fp32 (127
+// entries for HASH, 256 for VHASH). States whose window ends strictly inside
+// the tile read two in-range words with no wrap test; only the last few take
+// trellis_state. The AVX2 path does the same integer math and the same
+// lut*gamma product per weight, so tiles are bit-identical to the scalar loop.
 template <int KIND>
-static void trellis_decode_tile_k(const uint16_t * w, int64_t bits, const ggml_fp16_t * t,
+static void trellis_decode_tile_k(const uint16_t * w, int64_t bits, const float * ft,
         uint32_t a0, uint32_t a1, float gamma, float * out) {
     constexpr int     V      = KIND == GGML_TRELLIS_KIND_VHASH ? 4 : 1;
     constexpr int64_t steps  = 256/V;
     const int64_t     n_bits = steps*bits;
+    // states 0..n_fast-1 have p + 16 < n_bits
+    const int64_t     n_fast = std::min<int64_t>(steps, (n_bits - 16 + bits - 1)/bits);
     int64_t i = 0;
-    for (int64_t p = 0; p + 16 < n_bits; p += bits, ++i) {
+#if defined(__AVX2__)
+    {
+        const __m256i lane  = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+        const __m256i vbits = _mm256_set1_epi32((int) bits);
+        const __m256i v15   = _mm256_set1_epi32(15);
+        const __m256i v16   = _mm256_set1_epi32(16);
+        const __m256i vffff = _mm256_set1_epi32(0xFFFF);
+        const __m256i va0   = _mm256_set1_epi32((int) a0);
+        const __m256i va1   = _mm256_set1_epi32((int) a1);
+        const __m256  vg    = _mm256_set1_ps(gamma);
+        for (; i + 8 <= n_fast; i += 8) {
+            const __m256i p   = _mm256_mullo_epi32(_mm256_add_epi32(_mm256_set1_epi32((int) i), lane), vbits);
+            const __m256i q   = _mm256_srli_epi32(p, 4);
+            // 32-bit little-endian load at word q: w[q] | w[q+1] << 16
+            const __m256i raw = _mm256_i32gather_epi32((const int *) w, q, 2);
+            const __m256i win = _mm256_or_si256(_mm256_slli_epi32(raw, 16), _mm256_srli_epi32(raw, 16));
+            const __m256i st  = _mm256_and_si256(_mm256_srlv_epi32(win, _mm256_sub_epi32(v16, _mm256_and_si256(p, v15))), vffff);
+            if constexpr (KIND == GGML_TRELLIS_KIND_VHASH) {
+                // trellis_vhash: ((s*a0) >> 16) | ((s*a1) & 0xFFFF0000); its bytes, in memory order, are the 32 LUT indices
+                const __m256i h = _mm256_or_si256(_mm256_srli_epi32(_mm256_mullo_epi32(st, va0), 16),
+                                                  _mm256_andnot_si256(vffff, _mm256_mullo_epi32(st, va1)));
+                alignas(32) uint8_t hb[32];
+                _mm256_store_si256((__m256i *) hb, h);
+                for (int k = 0; k < 4; ++k) {
+                    const __m256i idx = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *) (hb + 8*k)));
+                    _mm256_storeu_ps(out + 4*i + 8*k, _mm256_mul_ps(_mm256_i32gather_ps(ft, idx, 4), vg));
+                }
+            } else {
+                const __m256i i0 = _mm256_srli_epi32(_mm256_and_si256(_mm256_mullo_epi32(st, va0), vffff), 10);
+                const __m256i i1 = _mm256_srli_epi32(_mm256_and_si256(_mm256_mullo_epi32(st, va1), vffff), 10);
+                _mm256_storeu_ps(out + i, _mm256_mul_ps(_mm256_i32gather_ps(ft, _mm256_add_epi32(i0, i1), 4), vg));
+            }
+        }
+    }
+#endif
+    for (; i < n_fast; ++i) {
+        const int64_t  p   = i*bits;
         const int64_t  q   = p >> 4;
         const uint32_t win = ((uint32_t) w[q] << 16) | w[q + 1];
         const uint32_t s   = (win >> (16 - (p & 15))) & 0xFFFF;
         if constexpr (KIND == GGML_TRELLIS_KIND_VHASH) {
             const uint32_t h = trellis_vhash(s, a0, a1);
-            out[4*i + 0] = GGML_CPU_FP16_TO_FP32(t[ h        & 255])*gamma;
-            out[4*i + 1] = GGML_CPU_FP16_TO_FP32(t[(h >>  8) & 255])*gamma;
-            out[4*i + 2] = GGML_CPU_FP16_TO_FP32(t[(h >> 16) & 255])*gamma;
-            out[4*i + 3] = GGML_CPU_FP16_TO_FP32(t[ h >> 24       ])*gamma;
+            out[4*i + 0] = ft[ h        & 255]*gamma;
+            out[4*i + 1] = ft[(h >>  8) & 255]*gamma;
+            out[4*i + 2] = ft[(h >> 16) & 255]*gamma;
+            out[4*i + 3] = ft[ h >> 24       ]*gamma;
         } else {
             const uint32_t i0 = ((s*a0) & 0xFFFF) >> 10;
             const uint32_t i1 = ((s*a1) & 0xFFFF) >> 10;
-            out[i] = GGML_CPU_FP16_TO_FP32(t[i0 + i1])*gamma;
+            out[i] = ft[i0 + i1]*gamma;
         }
     }
     for (; i < steps; ++i) {
@@ -12998,29 +13039,37 @@ static void trellis_decode_tile_k(const uint16_t * w, int64_t bits, const ggml_f
         if constexpr (KIND == GGML_TRELLIS_KIND_VHASH) {
             const uint32_t h = trellis_vhash(s, a0, a1);
             for (int v = 0; v < 4; ++v) {
-                out[4*i + v] = GGML_CPU_FP16_TO_FP32(t[(h >> 8*v) & 255])*gamma;
+                out[4*i + v] = ft[(h >> 8*v) & 255]*gamma;
             }
         } else {
             const uint32_t i0 = ((s*a0) & 0xFFFF) >> 10;
             const uint32_t i1 = ((s*a1) & 0xFFFF) >> 10;
-            out[i] = GGML_CPU_FP16_TO_FP32(t[i0 + i1])*gamma;
+            out[i] = ft[i0 + i1]*gamma;
         }
     }
 }
 
-static void trellis_decode_tile(const int32_t * d, const uint16_t * codes, const ggml_fp16_t * lut, float gamma,
+// widens matrix d's LUT to fp32
+static void trellis_lut_f32(const int32_t * d, const ggml_fp16_t * lut, float * ft) {
+    const ggml_fp16_t * t = lut + (int64_t) (uint32_t) d[3];
+    const int n = d[0] == GGML_TRELLIS_KIND_VHASH ? 256 : 127;
+    for (int k = 0; k < n; ++k) {
+        ft[k] = GGML_CPU_FP16_TO_FP32(t[k]);
+    }
+}
+
+static void trellis_decode_tile(const int32_t * d, const uint16_t * codes, const float * ft, float gamma,
         int64_t tile, float * out) {
     const int     kind   = d[0];
     const int64_t bits   = d[1];
     GGML_ASSERT(kind == GGML_TRELLIS_KIND_HASH || kind == GGML_TRELLIS_KIND_VHASH);
     const int     V      = kind == GGML_TRELLIS_KIND_VHASH ? 4 : 1;
     const int64_t n_bits = (256/V)*bits;
-    const uint16_t    * w = codes + (int64_t) (uint32_t) d[2] + tile*(n_bits/16);
-    const ggml_fp16_t * t = lut + (int64_t) (uint32_t) d[3];
+    const uint16_t * w = codes + (int64_t) (uint32_t) d[2] + tile*(n_bits/16);
     if (kind == GGML_TRELLIS_KIND_VHASH) {
-        trellis_decode_tile_k<GGML_TRELLIS_KIND_VHASH>(w, bits, t, (uint32_t) d[4], (uint32_t) d[5], gamma, out);
+        trellis_decode_tile_k<GGML_TRELLIS_KIND_VHASH>(w, bits, ft, (uint32_t) d[4], (uint32_t) d[5], gamma, out);
     } else {
-        trellis_decode_tile_k<GGML_TRELLIS_KIND_HASH>(w, bits, t, (uint32_t) d[4], (uint32_t) d[5], gamma, out);
+        trellis_decode_tile_k<GGML_TRELLIS_KIND_HASH>(w, bits, ft, (uint32_t) d[4], (uint32_t) d[5], gamma, out);
     }
 }
 
@@ -13154,10 +13203,12 @@ void ggml_compute_forward_trellis_mm(
             continue;
         }
         const ggml_fp16_t * g = (const ggml_fp16_t *) ((const char *) gamma->data + im*gamma->nb[1]);
+        float ft[256];
+        trellis_lut_f32(d, (const ggml_fp16_t *) lut->data, ft);
         for (int64_t b = 0; b < Nb; ++b) {
             const int64_t s  = a + b;
             const int64_t wv = d[6] == 1 ? b : s <= Nb - 1 ? Mb + Nb - 1 - s : Mb + Nb - 2 - s;
-            trellis_decode_tile(d, (const uint16_t *) codes->data, (const ggml_fp16_t *) lut->data,
+            trellis_decode_tile(d, (const uint16_t *) codes->data, ft,
                     GGML_CPU_FP16_TO_FP32(g[wv]), a*Nb + b, tile);
             if (rbs) {
                 const int64_t gw = n/rbs->ne[0];
