@@ -12967,28 +12967,60 @@ static inline uint32_t trellis_vhash(uint32_t s, uint32_t a0, uint32_t a1) {
     return ((s*a0) >> 16) | ((s*a1) & 0xFFFF0000u);
 }
 
+// one decode loop per kind, so the per-state branch and the descriptor loads
+// leave the inner loop. States whose window ends strictly inside the tile read
+// two in-range words with no wrap test; only the last few take trellis_state.
+template <int KIND>
+static void trellis_decode_tile_k(const uint16_t * w, int64_t bits, const ggml_fp16_t * t,
+        uint32_t a0, uint32_t a1, float gamma, float * out) {
+    constexpr int     V      = KIND == GGML_TRELLIS_KIND_VHASH ? 4 : 1;
+    constexpr int64_t steps  = 256/V;
+    const int64_t     n_bits = steps*bits;
+    int64_t i = 0;
+    for (int64_t p = 0; p + 16 < n_bits; p += bits, ++i) {
+        const int64_t  q   = p >> 4;
+        const uint32_t win = ((uint32_t) w[q] << 16) | w[q + 1];
+        const uint32_t s   = (win >> (16 - (p & 15))) & 0xFFFF;
+        if constexpr (KIND == GGML_TRELLIS_KIND_VHASH) {
+            const uint32_t h = trellis_vhash(s, a0, a1);
+            out[4*i + 0] = GGML_CPU_FP16_TO_FP32(t[ h        & 255])*gamma;
+            out[4*i + 1] = GGML_CPU_FP16_TO_FP32(t[(h >>  8) & 255])*gamma;
+            out[4*i + 2] = GGML_CPU_FP16_TO_FP32(t[(h >> 16) & 255])*gamma;
+            out[4*i + 3] = GGML_CPU_FP16_TO_FP32(t[ h >> 24       ])*gamma;
+        } else {
+            const uint32_t i0 = ((s*a0) & 0xFFFF) >> 10;
+            const uint32_t i1 = ((s*a1) & 0xFFFF) >> 10;
+            out[i] = GGML_CPU_FP16_TO_FP32(t[i0 + i1])*gamma;
+        }
+    }
+    for (; i < steps; ++i) {
+        const uint32_t s = trellis_state(w, i*bits, n_bits);
+        if constexpr (KIND == GGML_TRELLIS_KIND_VHASH) {
+            const uint32_t h = trellis_vhash(s, a0, a1);
+            for (int v = 0; v < 4; ++v) {
+                out[4*i + v] = GGML_CPU_FP16_TO_FP32(t[(h >> 8*v) & 255])*gamma;
+            }
+        } else {
+            const uint32_t i0 = ((s*a0) & 0xFFFF) >> 10;
+            const uint32_t i1 = ((s*a1) & 0xFFFF) >> 10;
+            out[i] = GGML_CPU_FP16_TO_FP32(t[i0 + i1])*gamma;
+        }
+    }
+}
+
 static void trellis_decode_tile(const int32_t * d, const uint16_t * codes, const ggml_fp16_t * lut, float gamma,
         int64_t tile, float * out) {
     const int     kind   = d[0];
     const int64_t bits   = d[1];
     GGML_ASSERT(kind == GGML_TRELLIS_KIND_HASH || kind == GGML_TRELLIS_KIND_VHASH);
     const int     V      = kind == GGML_TRELLIS_KIND_VHASH ? 4 : 1;
-    const int64_t steps  = 256/V;
-    const int64_t n_bits = steps*bits;
+    const int64_t n_bits = (256/V)*bits;
     const uint16_t    * w = codes + (int64_t) (uint32_t) d[2] + tile*(n_bits/16);
     const ggml_fp16_t * t = lut + (int64_t) (uint32_t) d[3];
-    for (int64_t i = 0; i < steps; ++i) {
-        const uint32_t s = trellis_state_fast(w, i*bits, n_bits);
-        if (kind == GGML_TRELLIS_KIND_VHASH) {
-            const uint32_t h = trellis_vhash(s, (uint32_t) d[4], (uint32_t) d[5]);
-            for (int v = 0; v < 4; ++v) {
-                out[4*i + v] = GGML_CPU_FP16_TO_FP32(t[(h >> 8*v) & 255])*gamma;
-            }
-        } else {
-            const uint32_t i0 = ((s*(uint32_t) d[4]) & 0xFFFF) >> 10;
-            const uint32_t i1 = ((s*(uint32_t) d[5]) & 0xFFFF) >> 10;
-            out[i] = GGML_CPU_FP16_TO_FP32(t[i0 + i1])*gamma;
-        }
+    if (kind == GGML_TRELLIS_KIND_VHASH) {
+        trellis_decode_tile_k<GGML_TRELLIS_KIND_VHASH>(w, bits, t, (uint32_t) d[4], (uint32_t) d[5], gamma, out);
+    } else {
+        trellis_decode_tile_k<GGML_TRELLIS_KIND_HASH>(w, bits, t, (uint32_t) d[4], (uint32_t) d[5], gamma, out);
     }
 }
 
