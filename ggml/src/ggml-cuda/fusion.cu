@@ -2822,8 +2822,8 @@ static void ggml_cuda_trellis_group_levels(const ggml_cgraph * cgraph, const int
     }
 }
 
-// The dense trellis matmuls after node i (within a window) whose inputs are ready now and match i's shape: input phases in one launch, matmuls in one more.
-// The output phases (and epilogues) of the members that can run early go in one more launch; the others run at their own node. Returns the nodes after i done here.
+// Group dense trellis matmuls with ready inputs matching node i. The last projection can run on a side stream.
+// Only hoist conflict-free output phases and epilogues. Return the number of nodes completed after i.
 static int ggml_cuda_try_group_trellis(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     constexpr int WINDOW = 160;
     ggml_tensor * node = cgraph->nodes[i];

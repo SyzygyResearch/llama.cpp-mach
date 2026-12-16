@@ -13149,7 +13149,7 @@ struct test_trellis_epi : public test_trellis_mm {
     }
 
     // the matmul and its chain of ops (test_trellis_group builds the chains of its members one after the other)
-    ggml_tensor * build_chain(ggml_context * ctx) {
+    ggml_tensor * build_chain(ggml_context * ctx, ggml_tensor * gate_input = nullptr) {
         const float thr = rlen == 16 ? 8.0f : 22.6f;
 
         // more than one token: the input [n, T] (the output [m, T]), unless the group gives one
@@ -13184,9 +13184,11 @@ struct test_trellis_epi : public test_trellis_mm {
             ggml_set_name(w, "w");
             cur = row_op(cur, 1, w, with_f);
         } else if (mode == 1) {
-            ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, m, T);
-            ggml_set_name(a, "a");
-            cur = ggml_mul(ctx, a, ggml_sigmoid(ctx, cur));
+            if (!gate_input) {
+                gate_input = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, m, T);
+                ggml_set_name(gate_input, "a");
+            }
+            cur = ggml_mul(ctx, gate_input, ggml_sigmoid(ctx, cur));
         } else {
             const int64_t K  = 4;
             const int64_t K1 = K - 1;
@@ -13316,6 +13318,7 @@ struct test_trellis_group : public test_trellis_mm {
                 case 'V': members.emplace_back(new test_trellis_epi(1024, 2304, 768, 1024, cfg, 2, 128, false, 0, false, 2, 2, T, n_slots)); break;
                 case 'R': members.emplace_back(new test_trellis_epi(384,  2304, 768, 384,  cfg, 0, 16,  true, 0, false, 0, 0, T)); break;
                 case 'Q': members.emplace_back(new test_trellis_epi(3072, 2304, 768, 3072, cfg, 0, 128, true, 0, false, 0, 0, T)); break;
+                case 'A': // the gate consumes a result of the preceding projection
                 case 'G': members.emplace_back(new test_trellis_epi(3072, 2304, 768, 3072, cfg, 1, 128, false, 0, false, 0, 0, T)); break;
                 default: GGML_ABORT("unknown member");
             }
@@ -13334,7 +13337,14 @@ struct test_trellis_group : public test_trellis_mm {
             mb->gf   = gf;
             mb->x_in = x;
             mb->verify.clear();
-            outs.push_back(mb->build_chain(ctx));
+            ggml_tensor * gate_input = nullptr;
+            if (names[outs.size()] == 'A') {
+                // A separate operation on Q keeps the gate's product out of the group epilogue.
+                GGML_ASSERT(!outs.empty() && names[outs.size() - 1] == 'Q');
+                gate_input = ggml_silu(ctx, ggml_reshape_2d(ctx, outs.back(), mb->m, T));
+                ggml_build_forward_expand(gf, gate_input);
+            }
+            outs.push_back(mb->build_chain(ctx, gate_input));
             ggml_build_forward_expand(gf, outs.back());
         }
         ggml_tensor * last = outs.back();
@@ -14716,6 +14726,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         if (cfg != 8) {
             test_cases.emplace_back(new test_trellis_group(cfg, true,  0, "KVRQ"));
             test_cases.emplace_back(new test_trellis_group(cfg, true,  8, "KVRQG"));
+            test_cases.emplace_back(new test_trellis_group(cfg, true,  0, "KVRQA"));
+            test_cases.emplace_back(new test_trellis_group(cfg, false, 8, "KVRQA"));
             test_cases.emplace_back(new test_trellis_group(cfg, false, 8, "KVRQ"));
             test_cases.emplace_back(new test_trellis_group(cfg, true,  8, "RQK"));
             test_cases.emplace_back(new test_trellis_group(cfg, false, 0, "QR"));

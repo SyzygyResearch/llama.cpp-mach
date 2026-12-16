@@ -5,6 +5,8 @@
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
+#include "internal-ops.cuh"
+
 #include <mma.h>
 
 #define TRELLIS_ROT_THREADS 256
@@ -384,7 +386,7 @@ static __device__ __forceinline__ void trellis_epi_grouped(const ggml_cuda_trell
     }
 }
 
-// A group of dense matmuls (ggml_cuda_op_trellis_mm_group): the input phases of all members in one trellis_rot_kernel launch, their matmuls in one trellis_mm_lean_kernel or trellis_mm_leanmc_kernel launch (GRP = true).
+// A group of dense matmuls (ggml_cuda_op_trellis_mm_group): the input phases of all members in one trellis_rot_kernel launch, their matmuls in trellis_mm_lean_kernel or trellis_mm_leanmc_kernel (GRP = true).
 // Member o owns the next op[o].blocks blocks (input) or items (matmul), numbered as in its own launch; its tensors and sizes come from op[o], the rest from the kernel arguments.
 struct trellis_group_in_op {
     const float   * x;
@@ -4511,10 +4513,21 @@ bool ggml_cuda_op_trellis_mm_group(ggml_backend_cuda_context & ctx, ggml_tensor 
         });
     }
 
+    // Attention does not need the gate until the final product. The group
+    // conflict check permits an early output only if it is safe to move it
+    // past the intervening nodes. Leave fused epilogues on the main stream.
+    const int cc   = ggml_cuda_info().devices[ctx.device].cc;
+    const int last = n_ops - 1;
+    const bool split_gate = (cc == GGML_CUDA_CC_HOPPER || cc == GGML_CUDA_CC_BLACKWELL_SM100) &&
+            ggml_cuda_inkling_fast_path(cc) && !mc && !both && !rbs && ctx.curr_stream_no == 0 &&
+            n == 2304 && rot_in == 768 && n_split >= 2 && n_split <= 4 && n_ops >= 3 &&
+            outs && outs[last].on && !outs[last].epi_on &&
+            ggml_get_op_params_i32(ops[last], 0) == 3072 && ggml_get_op_params_i32(ops[last], 3) == 3072;
+    const int gate_r = cc == GGML_CUDA_CC_HOPPER ? 4 : 3;
+
     // Match the grouped row count to a single wave, retaining both the original
     // column splits and the offsets of each member in the split-sum buffer.
-    const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    if (!mc && r == 2 && !both && !rbs && groups*n_split > grid &&
+    if (!mc && r == 2 && !both && !rbs && groups*n_split > grid && !(split_gate && cc == GGML_CUDA_CC_HOPPER) &&
             (cc == GGML_CUDA_CC_HOPPER || cc == GGML_CUDA_CC_BLACKWELL_SM100)) {
         const int strips = cc == GGML_CUDA_CC_BLACKWELL_SM100 && n_split == 3 ? 4 : 3;
         int64_t rows = 0;
@@ -4530,21 +4543,23 @@ bool ggml_cuda_op_trellis_mm_group(ggml_backend_cuda_context & ctx, ggml_tensor 
         }
     }
 
-    // the split sums stay in one pool buffer until the last member's output phase, the rotated inputs only for this call (allocated after, so freed first). Per member: xr [n_slot][n], z [n_split][n_slot][m]
+    // Keep the gate's rotated input with the split sums until the streams
+    // join at the last member. The other inputs can be freed on return.
+    // Moving one vector preserves the total allocation and all sum offsets.
     int64_t z_len = 0;
     for (int o = 0; o < n_ops; ++o) {
         z_len += (int64_t) n_split*n_slot*ggml_get_op_params_i32(ops[o], 0);
     }
     size_t z_size = 0;
-    float * zbuf = (float *) ctx.pool().alloc(z_len*sizeof(float), &z_size);
+    float * zbuf = (float *) ctx.pool().alloc((z_len + (split_gate ? n : 0))*sizeof(float), &z_size);
     ctx.trellis_pending_buf  = zbuf;
     ctx.trellis_pending_size = z_size;
-    ggml_cuda_pool_alloc<float> xrb(ctx.pool(), (size_t) n*n_slot*n_ops);
+    ggml_cuda_pool_alloc<float> xrb(ctx.pool(), (size_t) n*n_slot*(split_gate ? last : n_ops));
 
     trellis_group_in_args   gi = {};
     trellis_group_lean_args ga = {};
-    float * xr = xrb.get();
-    float * z  = zbuf;
+    trellis_group_lean_args gate = {};
+    float * z = zbuf;
     for (int o = 0; o < n_ops; ++o) {
         const ggml_tensor * op  = ops[o];
         const ggml_tensor * io  = op->src[9];
@@ -4552,6 +4567,8 @@ bool ggml_cuda_op_trellis_mm_group(ggml_backend_cuda_context & ctx, ggml_tensor 
         const int m     = ggml_get_op_params_i32(op, 0);
         const int rbs_g = rb ? (int) rb->ne[0] : 1;
 
+        const bool is_gate = split_gate && o == last;
+        float * xr = is_gate ? zbuf + z_len : xrb.get() + (int64_t) o*n*n_slot;
         trellis_group_in_op & q = gi.op[gi.n_ops++];
         q.x      = (const float *) op->src[6]->data;
         q.xr     = xr;
@@ -4560,7 +4577,9 @@ bool ggml_cuda_op_trellis_mm_group(ggml_backend_cuda_context & ctx, ggml_tensor 
         q.io     = io ? (const float *) io->data : nullptr;
         q.blocks = n/rot_in;
 
-        trellis_group_lean_op & a = ga.op[ga.n_ops++];
+        const int strips = is_gate ? gate_r : r;
+        trellis_group_lean_args & group = is_gate ? gate : ga;
+        trellis_group_lean_op & a = group.op[group.n_ops++];
         a.codes   = (const uint16_t *) op->src[0]->data;
         a.desc    = (const int32_t *) op->src[1]->data;
         a.gamma   = (const half *) op->src[2]->data;
@@ -4571,17 +4590,18 @@ bool ggml_cuda_op_trellis_mm_group(ggml_backend_cuda_context & ctx, ggml_tensor 
         a.m       = m;
         a.rbs_g   = rbs_g;
         a.inv_gw  = rb ? 1.0f/(float) (n/rbs_g) : 1.0f;
-        a.blocks  = (m/16 + r - 1)/r*n_split;
-        ga.n_items += a.blocks;
+        a.blocks  = (m/16 + strips - 1)/strips*n_split;
+        group.n_items += a.blocks;
 
         ctx.trellis_pending.push_back({ op, z, n_split, outs && outs[o].on });
-        xr += (int64_t) n*n_slot;
-        z  += (int64_t) n_split*n_slot*m;
+        z += (int64_t) n_split*n_slot*m;
     }
 
     // Issue one item per block for the four-strip, hash-only group kernel.
     if (!mc && r == 4 && !both) {
         grid = ga.n_items;
+    } else if (split_gate) {
+        grid = std::min(grid, ga.n_items);
     }
 
     // the input phases as trellis_rot_launch runs them (radix 12, shared memory past a warp); slot s (grid z) reads x + s*n and writes xr + s*n
@@ -4602,7 +4622,18 @@ bool ggml_cuda_op_trellis_mm_group(ggml_backend_cuda_context & ctx, ggml_tensor 
             (int64_t) 0, none, gi, (const uint8_t *) nullptr, (const float *) nullptr);
         CUDA_CHECK(cudaGetLastError());
     }
-    // the matmuls: the items of all members in one lean (or multi-column lean) launch
+
+    // Both streams need the shared input launch. Queue the main projection
+    // and its output first so attention can start while the gate is in flight.
+    cudaStream_t gate_stream = split_gate ? ggml_cuda_internal_async_projection(ctx, ops[last]) : nullptr;
+    auto launch_decode = [&](const trellis_group_lean_args & args, int strips, int blocks, cudaStream_t target) {
+        trellis_lean_with<true>(strips, both, rbs, [&](auto kernel, int, const int threads) {
+            ggml_cuda_kernel_launch(kernel, {dim3(blocks), dim3(threads), smem, target},
+                (const uint16_t *) nullptr, (const int32_t *) nullptr, (const half *) nullptr, (const half *) nullptr,
+                (const float *) nullptr, (float *) nullptr, (const float *) nullptr, (const int32_t *) nullptr, (int64_t) 0,
+                (int64_t) 0, 1, 0, n, 1, 1, n_split, tps, 1, 1.0f, args);
+        });
+    };
     if (mc) {
         trellis_leanmc_with<true>(r, both, rbs, [&](auto kernel, int) {
             ggml_cuda_kernel_launch(kernel, {dim3(grid), TRELLIS_LEAN_THREADS, smem, stream},
@@ -4611,16 +4642,11 @@ bool ggml_cuda_op_trellis_mm_group(ggml_backend_cuda_context & ctx, ggml_tensor 
                 (int64_t) 0, 1, 0, n, 1, n_slot, n_split, tps, 1, 1.0f, ga);
         });
     } else {
-        trellis_lean_with<true>(r, both, rbs, [&](auto kernel, int, const int threads) {
-            ggml_cuda_kernel_launch(kernel, {dim3(grid), dim3(threads), smem, stream},
-                (const uint16_t *) nullptr, (const int32_t *) nullptr, (const half *) nullptr, (const half *) nullptr,
-                (const float *) nullptr, (float *) nullptr, (const float *) nullptr, (const int32_t *) nullptr, (int64_t) 0,
-                (int64_t) 0, 1, 0, n, 1, 1, n_split, tps, 1, 1.0f, ga);
-        });
+        launch_decode(ga, r, grid, stream);
     }
     CUDA_CHECK(cudaGetLastError());
 
-    // the output phases that run now, in one launch, a block per value slot of each rotation block (trellis_rot_out_slot: the numbers of the member's own output phase)
+    // Each output phase uses one block per value slot of a rotation block.
     if (outs) {
         trellis_group_out_args go = {};
         int    threads = 0;
@@ -4689,8 +4715,24 @@ bool ggml_cuda_op_trellis_mm_group(ggml_backend_cuda_context & ctx, ggml_tensor 
             if (shm > 48*1024) {
                 CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) shm));
             }
-            ggml_cuda_kernel_launch(kernel, {dim3(blocks), dim3((unsigned) threads), shm, stream}, go);
-            CUDA_CHECK(cudaGetLastError());
+            auto launch_output = [&](const trellis_group_out_args & args, int count, cudaStream_t target) {
+                ggml_cuda_kernel_launch(kernel, {dim3(count), dim3((unsigned) threads), shm, target}, args);
+                CUDA_CHECK(cudaGetLastError());
+            };
+            if (split_gate) {
+                trellis_group_out_args gate_out = {};
+                gate_out.n_ops = 1;
+                gate_out.op[0] = go.op[--go.n_ops];
+                const int gate_blocks = gate_out.op[0].blocks;
+                if (go.n_ops > 0) {
+                    launch_output(go, blocks - gate_blocks, stream);
+                }
+                launch_decode(gate, gate_r, gate.n_items, gate_stream);
+                CUDA_CHECK(cudaGetLastError());
+                launch_output(gate_out, gate_blocks, gate_stream);
+            } else {
+                launch_output(go, blocks, stream);
+            }
         }
 
         // more than one token: the members' epilogues in one more launch (trellis_epi_tok_kernel)
