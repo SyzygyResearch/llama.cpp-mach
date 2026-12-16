@@ -12946,6 +12946,21 @@ static inline uint32_t trellis_state(const uint16_t * w, int64_t p, int64_t n_bi
     return s;
 }
 
+// trellis_state for a window that does not wrap: n_bits is a multiple of 16, so when
+// p + 16 <= n_bits the window spans words p/16 and (when unaligned) p/16 + 1, both in range
+static inline uint32_t trellis_state_fast(const uint16_t * w, int64_t p, int64_t n_bits) {
+    if (p + 16 > n_bits) {
+        return trellis_state(w, p, n_bits);
+    }
+    const int64_t  q   = p >> 4;
+    const uint32_t off = (uint32_t) (p & 15);
+    if (off == 0) {
+        return w[q];
+    }
+    const uint32_t win = ((uint32_t) w[q] << 16) | w[q + 1];
+    return (win >> (16 - off)) & 0xFFFF;
+}
+
 // decodes tile (a, b) of a trellis-coded matrix into out[16][16], gamma included
 // GGML_TRELLIS_KIND_VHASH: the 32-bit hash of a state, one byte per weight
 static inline uint32_t trellis_vhash(uint32_t s, uint32_t a0, uint32_t a1) {
@@ -12963,7 +12978,7 @@ static void trellis_decode_tile(const int32_t * d, const uint16_t * codes, const
     const uint16_t    * w = codes + (int64_t) (uint32_t) d[2] + tile*(n_bits/16);
     const ggml_fp16_t * t = lut + (int64_t) (uint32_t) d[3];
     for (int64_t i = 0; i < steps; ++i) {
-        const uint32_t s = trellis_state(w, i*bits, n_bits);
+        const uint32_t s = trellis_state_fast(w, i*bits, n_bits);
         if (kind == GGML_TRELLIS_KIND_VHASH) {
             const uint32_t h = trellis_vhash(s, (uint32_t) d[4], (uint32_t) d[5]);
             for (int v = 0; v < 4; ++v) {
@@ -13215,7 +13230,7 @@ void ggml_compute_forward_trellis_get_rows(
         for (int64_t c = 0; c < n_chunk; ++c) {
             const uint16_t * w = w16 + (int64_t) (uint32_t) ri[0] + c*(n_bits/16);
             for (int64_t i = 0; i < chunk; ++i) {
-                const uint32_t st = trellis_state(w, i*bits, n_bits);
+                const uint32_t st = trellis_state_fast(w, i*bits, n_bits);
                 const uint32_t i0 = ((st*(uint32_t) d[4]) & 0xFFFF) >> 10;
                 const uint32_t i1 = ((st*(uint32_t) d[5]) & 0xFFFF) >> 10;
                 hat[c*chunk + i] = GGML_CPU_FP16_TO_FP32(tb[i0 + i1])*rs;
