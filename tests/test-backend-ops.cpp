@@ -13097,8 +13097,14 @@ struct test_trellis_mm : public test_case {
                     rows[k] = 5 + (int64_t) k;
                 }
                 ggml_backend_tensor_set(t, rows.data(), 0, rows.size()*sizeof(int64_t));
-            } else if (t->op == GGML_OP_NONE && t->view_src == NULL) {
-                init_tensor_uniform(t);
+            } else if (t->view_src == NULL) {
+                if (t->op == GGML_OP_NONE) {
+                    init_tensor_uniform(t);
+                } else {
+                    // The backend comparison copies the whole graph before execution,
+                    // including intermediate results. Leave the input views intact.
+                    ggml_backend_tensor_memset(t, 0xcd, 0, ggml_nbytes(t));
+                }
             }
         }
     }
@@ -13143,7 +13149,7 @@ struct test_trellis_epi : public test_trellis_mm {
     }
 
     // the matmul and its chain of ops (test_trellis_group builds the chains of its members one after the other)
-    ggml_tensor * build_chain(ggml_context * ctx) {
+    ggml_tensor * build_chain(ggml_context * ctx, ggml_tensor * gate_input = nullptr) {
         const float thr = rlen == 16 ? 8.0f : 22.6f;
 
         // more than one token: the input [n, T] (the output [m, T]), unless the group gives one
@@ -13178,9 +13184,11 @@ struct test_trellis_epi : public test_trellis_mm {
             ggml_set_name(w, "w");
             cur = row_op(cur, 1, w, with_f);
         } else if (mode == 1) {
-            ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, m, T);
-            ggml_set_name(a, "a");
-            cur = ggml_mul(ctx, a, ggml_sigmoid(ctx, cur));
+            if (!gate_input) {
+                gate_input = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, m, T);
+                ggml_set_name(gate_input, "a");
+            }
+            cur = ggml_mul(ctx, gate_input, ggml_sigmoid(ctx, cur));
         } else {
             const int64_t K  = 4;
             const int64_t K1 = K - 1;
@@ -13310,6 +13318,7 @@ struct test_trellis_group : public test_trellis_mm {
                 case 'V': members.emplace_back(new test_trellis_epi(1024, 2304, 768, 1024, cfg, 2, 128, false, 0, false, 2, 2, T, n_slots)); break;
                 case 'R': members.emplace_back(new test_trellis_epi(384,  2304, 768, 384,  cfg, 0, 16,  true, 0, false, 0, 0, T)); break;
                 case 'Q': members.emplace_back(new test_trellis_epi(3072, 2304, 768, 3072, cfg, 0, 128, true, 0, false, 0, 0, T)); break;
+                case 'A': // the gate consumes a result of the preceding projection
                 case 'G': members.emplace_back(new test_trellis_epi(3072, 2304, 768, 3072, cfg, 1, 128, false, 0, false, 0, 0, T)); break;
                 default: GGML_ABORT("unknown member");
             }
@@ -13328,7 +13337,14 @@ struct test_trellis_group : public test_trellis_mm {
             mb->gf   = gf;
             mb->x_in = x;
             mb->verify.clear();
-            outs.push_back(mb->build_chain(ctx));
+            ggml_tensor * gate_input = nullptr;
+            if (names[outs.size()] == 'A') {
+                // A separate operation on Q keeps the gate's product out of the group epilogue.
+                GGML_ASSERT(!outs.empty() && names[outs.size() - 1] == 'Q');
+                gate_input = ggml_silu(ctx, ggml_reshape_2d(ctx, outs.back(), mb->m, T));
+                ggml_build_forward_expand(gf, gate_input);
+            }
+            outs.push_back(mb->build_chain(ctx, gate_input));
             ggml_build_forward_expand(gf, outs.back());
         }
         ggml_tensor * last = outs.back();
@@ -13408,12 +13424,12 @@ struct test_trellis_moe_epi : public test_trellis_mm {
     std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
 
     std::string vars() override {
-        return VARS_TO_STR9(m, n, n_exp, n_used, rot_in, rot_out, cfg, mode, conv);
+        return VARS_TO_STR10(m, n, n_exp, n_used, rot_in, rot_out, cfg, mode, conv, io);
     }
 
-    test_trellis_moe_epi(int mode, int64_t n_exp, int64_t n_used, int cfg, int conv = 0)
+    test_trellis_moe_epi(int mode, int64_t n_exp, int64_t n_used, int cfg, int conv = 0, bool with_io = true)
         : test_trellis_mm(mode == 0 ? 1152 : 2304, mode == 0 ? 2304 : 1152, mode == 0 ? 2 : 1, n_exp, n_used, 1, mode == 0,
-              mode == 0 ? 768 : 384, mode == 0 ? 384 : 768, cfg, 0, false, true),
+              mode == 0 ? 768 : 384, mode == 0 ? 384 : 768, cfg, 0, false, with_io),
           mode(mode), conv(conv) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
@@ -13504,9 +13520,9 @@ struct test_trellis_moe_chain : public test_trellis_moe_epi {
         return "TRELLIS_MOE_CHAIN";
     }
 
-    test_trellis_moe_chain(int64_t n_exp, int64_t n_used, int cfg)
-        : test_trellis_moe_epi(0, n_exp, n_used, cfg),
-          down(new test_trellis_mm(2304, 1152, 1, n_exp, n_used, 1, false, 384, 768, cfg, 0, false, true)) {}
+    test_trellis_moe_chain(int64_t n_exp, int64_t n_used, int cfg, bool with_io = true)
+        : test_trellis_moe_epi(0, n_exp, n_used, cfg, 0, with_io),
+          down(new test_trellis_mm(2304, 1152, 1, n_exp, n_used, 1, false, 384, 768, cfg, 0, false, with_io)) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * act = test_trellis_moe_epi::build_graph(ctx);
@@ -13557,6 +13573,27 @@ struct test_trellis_gate_in : public test_trellis_mm {
         x_in = ggml_mul(ctx, ggml_sigmoid(ctx, a), b);
         ggml_set_name(x_in, "x");
         return test_trellis_mm::build_graph(ctx);
+    }
+};
+
+// The folded attention gate, packed projection and short conv. Check both the
+// output and the updated history, including a case that keeps the dynamic taps.
+struct test_trellis_projection : public test_trellis_epi {
+    test_trellis_projection(int cfg, bool residual, int64_t heads = 0)
+        : test_trellis_epi(2304, 3072, 3072, 768, cfg, 2, 128, false, heads, residual) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "TRELLIS_GATE_IN";
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * sig = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, 1);
+        ggml_tensor * mul = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, 1);
+        ggml_set_name(sig, "sig");
+        ggml_set_name(mul, "mul");
+        x_in = ggml_mul(ctx, ggml_sigmoid(ctx, sig), mul);
+        return test_trellis_epi::build_graph(ctx);
     }
 };
 
@@ -14517,6 +14554,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
     test_cases.emplace_back(new test_depth_mix(2304, 4, 1, 1, true));
+    // One token with every small stack depth, including the fused norm.
+    test_cases.emplace_back(new test_depth_mix(2304, 2, 3, 1));
+    for (int64_t B : { 2, 3, 4 }) {
+        test_cases.emplace_back(new test_depth_mix(2304, B, 1, 1, false, 0, 0, 1));
+    }
     // the mix + rms_norm * weight fusion (register kernel), both graph forms, and B past the register kernel's 8 rows
     for (int tail : { 1, 2 }) {
         for (int64_t T : { 1, 3 }) {
@@ -14671,6 +14713,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_trellis_mm(48, 256, 1, 0, 1, 33, true, 256, 1, 3, 2, true));
     test_cases.emplace_back(new test_trellis_mm(192, 96, 1, 9, 4, 30, false, 96, 192));
     test_cases.emplace_back(new test_trellis_mm(1152, 2304, 2, 18, 8, 40, true, 768, 384));
+    // Full 64 x 64 tiles with a one-column tail. Every expert sees all 65 tokens,
+    // and the 16 gate/up matrices cover every codec in test_trellis_mm::cfgs().
+    test_cases.emplace_back(new test_trellis_mm(128, 192, 2, 8, 8, 65, true, 192, 64, -1, 0, false, true));
     // io scales: decode with split columns, no rotation, every kind, experts, tensor-core path
     for (int cfg : { 0, 4, 8 }) {
         test_cases.emplace_back(new test_trellis_mm(768, 3072, 1, 0, 1, 1, true, 3072, 768, cfg, 0, false, true));
@@ -14680,6 +14725,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int cfg : { 3, 8 }) {
         if (cfg != 8) {
             test_cases.emplace_back(new test_trellis_group(cfg, true,  0, "KVRQ"));
+            test_cases.emplace_back(new test_trellis_group(cfg, true,  8, "KVRQG"));
+            test_cases.emplace_back(new test_trellis_group(cfg, true,  0, "KVRQA"));
+            test_cases.emplace_back(new test_trellis_group(cfg, false, 8, "KVRQA"));
             test_cases.emplace_back(new test_trellis_group(cfg, false, 8, "KVRQ"));
             test_cases.emplace_back(new test_trellis_group(cfg, true,  8, "RQK"));
             test_cases.emplace_back(new test_trellis_group(cfg, false, 0, "QR"));
@@ -14712,8 +14760,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // gate_up + situ + down with the same ids: down's input phase in the situ's blocks on CUDA
     for (int cfg : { -1, 3, 8 }) {
         test_cases.emplace_back(new test_trellis_moe_chain(18, 8, cfg));
+        // Majorana's routed projections have no per-channel input or output scales.
+        test_cases.emplace_back(new test_trellis_moe_chain(18, 8, cfg, false));
     }
     test_cases.emplace_back(new test_trellis_moe_chain(9, 4, -1));
+    // Hopper single-token dispatch. The last three-strip expert block has one padded strip.
+    test_cases.emplace_back(new test_trellis_mm(2288, 1152, 1, 18, 8, 1, false, 384, 16));
+    // Four-bit dense decode and its narrower fallback, including an odd
+    // number of strips with column scales and a partial final row group.
+    for (int cfg : { 2, 3 }) {
+        test_cases.emplace_back(new test_trellis_mm(2304, 3072, 1, 0, 1, 1, true, 3072, 768, cfg));
+        test_cases.emplace_back(new test_trellis_mm(2288, 3072, 1, 0, 1, 1, true, 3072, 16, cfg, 0, true, true));
+    }
+    test_cases.emplace_back(new test_trellis_projection(3, false));
+    test_cases.emplace_back(new test_trellis_projection(3, true));
+    test_cases.emplace_back(new test_trellis_projection(8, true));
+    test_cases.emplace_back(new test_trellis_projection(3, true, 18));
     for (int64_t n_tokens : { 1, 4 }) {
         for (int cfg : { -1, 3 }) {
             test_cases.emplace_back(new test_trellis_gate_in(n_tokens, cfg, n_tokens == 1));
@@ -16441,6 +16503,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_w4a8(GGML_TYPE_NVFP4, GGML_TYPE_F32,   64, 13, 4608, {3, 2}, {2, 2}));
     // 4-bit src1 with broadcast: src1 rows of different magnitudes, so a wrong row, channel or sample of the src1 scales changes the result
     test_cases.emplace_back(new test_mul_mat_rows_scaled(GGML_TYPE_NVFP4, GGML_TYPE_F32, 63, 13, 4608, {3, 2}, {2, 2}));
+    // Single-token router with resident FP32 weights and a half-block tail.
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 128, 1, 2304, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
     // 8-bit and 4-bit src1 with the weights in a WEIGHTS buffer (with PDL the kernel reads them before the wait)
     test_cases.emplace_back(new test_mul_mat        (GGML_TYPE_NVFP4, GGML_TYPE_F32, 6170, 13, 4608, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
     test_cases.emplace_back(new test_mul_mat_src1_q4(GGML_TYPE_NVFP4, GGML_TYPE_F32, 6170, 13, 4608, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
@@ -17848,6 +17912,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
         test_cases.emplace_back(new test_flash_attn_ext_bias_indexed( 64, 2, 3, 768,  7, 2,   17, kv_rows, false));
+        test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 8, 3, 256,  1, 1, 1025, kv_rows));
         test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 8, 3, 512, 65, 1, 1025, kv_rows));
         test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 768, 1, 1, 17, kv_rows, true, GGML_TYPE_F8_E4M3));
         for (ggml_type type : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {

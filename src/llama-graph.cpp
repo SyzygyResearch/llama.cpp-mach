@@ -1917,7 +1917,6 @@ const llama_trellis & llm_graph_context::trellis_of(const ggml_tensor * w) const
 }
 
 ggml_tensor * llm_graph_context::build_trellis_mm(
-        const llama_trellis       & tr,
         const llama_trellis_weight & tw,
           ggml_tensor * cur,
           ggml_tensor * ids) const {
@@ -1929,7 +1928,7 @@ ggml_tensor * llm_graph_context::build_trellis_mm(
             x = ggml_reshape_3d(ctx0, x, x->ne[0], x->ne[1], x->ne[2]*x->ne[3]);
         }
     }
-    ggml_tensor * res = ggml_trellis_mm(ctx0, tw.codes, tw.desc, tw.gamma, tw.signs, tw.scale, tr.lut,
+    ggml_tensor * res = ggml_trellis_mm(ctx0, tw.codes, tw.desc, tw.gamma, tw.signs, tw.scale, tw.lut,
             x, ids, tw.rbs, tw.io_scale, tw.m, tw.n_part, tw.rot_in, tw.rot_out, tw.kinds);
     if (ids == nullptr && cur->ne[3] != 1) {
         res = ggml_reshape_4d(ctx0, res, res->ne[0], cur->ne[1], cur->ne[2], cur->ne[3]);
@@ -1946,7 +1945,7 @@ ggml_tensor * llm_graph_context::build_trellis_head(
 
     ggml_tensor * z = nullptr;
     for (const auto & g : tr.head) {
-        ggml_tensor * zg = build_trellis_mm(tr, g, x, nullptr);
+        ggml_tensor * zg = build_trellis_mm(g, x, nullptr);
         z = z ? ggml_concat(ctx0, z, zg, 0) : zg;
     }
     z = ggml_mul(ctx0, z, tr.head_rs);
@@ -1977,7 +1976,7 @@ ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * cur) const {
     const llama_trellis & tr = trellis_of(w);
     if (const llama_trellis_weight * tw = tr.find(w)) {
-        return build_trellis_mm(tr, *tw, cur, nullptr);
+        return build_trellis_mm(*tw, cur, nullptr);
     }
     if (w != nullptr && w == tr.head_w) {
         return build_trellis_head(tr, cur);
@@ -2058,7 +2057,7 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
                  bool   cached) const {
     if (const llama_trellis_weight * tw = model.trellis.find(w)) {
         GGML_ASSERT(slots == nullptr && "the MoE expert cache does not hold trellis-coded experts");
-        return build_trellis_mm(model.trellis, *tw, cur, ids);
+        return build_trellis_mm(*tw, cur, ids);
     }
     ggml_tensor * w_s = get_weight_scale(w);
     ggml_tensor * x_s = get_input_scale(w);

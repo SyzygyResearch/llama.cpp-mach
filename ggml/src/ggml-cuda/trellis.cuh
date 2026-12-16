@@ -87,8 +87,8 @@ bool ggml_cuda_trellis_epi_grouped_supported(const ggml_tensor * op, int group);
 // the MoE trellis matmul dst with its grouped epilogue epi (situ or combine); dst itself is not written
 void ggml_cuda_op_trellis_mm_epi(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_trellis_epi & epi);
 
-// a group of up to GGML_CUDA_TRELLIS_GROUP_MAX dense trellis matmuls with ready inputs of one size, rotation block and token count: input phases in one launch, matmuls in one lean (1 token) or multi-column lean (2 .. 8) launch
-// members with outs[o].on run their output phases (and epilogues) in one more launch; the others' split sums wait in ctx.trellis_pending for their own node (ggml_cuda_op_trellis_mm)
+// Dense trellis matmuls with matching input size, rotation block and token count share one input launch.
+// Queue outs[o].on outputs early, possibly on a side stream. Other members read ctx.trellis_pending at their own nodes.
 #define GGML_CUDA_TRELLIS_GROUP_MAX 8
 
 struct ggml_cuda_trellis_group_out {

@@ -47,6 +47,19 @@ cmake --build build --config Release -j
 
 GPU offload is automatic in GPU builds (no `-ngl` flag needed).
 
+### Windows x64 CPUs without AVX2
+
+Keep the `ggml-cpu-*.dll` files next to `llama-server.exe` and `llama-cli.exe`.
+The Windows builds select a compatible CPU backend at startup. If an older
+archive fails to start on a CPU without AVX2, use a build that includes
+`ggml-cpu-x64.dll`, or build from an x64 Native Tools Command Prompt with
+the backend flag for your GPU.
+
+```bat
+cmake -B build -DGGML_VULKAN=ON -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON
+cmake --build build --config Release -j
+```
+
 ## Vision
 
 The multimodal variant pairs the same language GGUF with a projector file — get both from [SyzygyResearch/Mach-1-Additive-35B-Multimodal-GGUF](https://huggingface.co/SyzygyResearch/Mach-1-Additive-35B-Multimodal-GGUF):
@@ -82,7 +95,7 @@ The multimodal variant pairs the same language GGUF with a projector file — ge
 
 ## Majorana-1
 
-[SyzygyResearch/Majorana-1-GGUF](https://huggingface.co/SyzygyResearch/Majorana-1-GGUF) is Inkling-2-Mini at 1.716 bits per weight: one 5.71 GB file. Build with CUDA (or on a Mac, where Metal is the default), then:
+[SyzygyResearch/Majorana-1-GGUF](https://huggingface.co/SyzygyResearch/Majorana-1-GGUF) is Inkling-2-Mini at 1.716 bits per weight: one 5.71 GB file. Build with CUDA or Vulkan, or use the default Metal backend on a Mac.
 
 ```sh
 # interactive chat
@@ -92,9 +105,27 @@ The multimodal variant pairs the same language GGUF with a projector file — ge
 ./build/bin/llama-server -hf SyzygyResearch/Majorana-1-GGUF -ngl 99 -fa on -c 32768 --jinja --temp 1.0
 ```
 
-- The fast decode paths are CUDA, tuned for Ampere, Hopper and Blackwell, and Metal on Apple silicon. Other backends run the codec ops on the CPU.
+- For NVIDIA GPUs, see the [Majorana-1 CUDA build and benchmarks](docs/majorana-cuda.md). Metal supports Apple silicon.
+- Vulkan decodes the packed weights on the GPU using 16-bit storage and 32-bit arithmetic. On an 8 GB card, start with `-c 4096 -fa auto`. Check `llama-server --list-devices` and the model buffer sizes in the startup log. Large expert tensors can use two storage buffer ranges. Tensors that exceed the device limits fall back to the CPU.
 - Speculative decoding works with Inkling-2-Mini's DSpark drafter: export it as in [docs/speculative.md](docs/speculative.md#dspark-draft-dspark), then add `-md Inkling-2-Mini-DSpark.gguf --spec-type draft-dspark --spec-draft-n-max 3`.
 - Sample at temperature 1.0. The chat template is stored in the GGUF.
+
+## Multi-GPU placement
+
+Use `-sm layer` to split packed models across GPUs. For example, `-ts 3,1`
+assigns about three quarters of the offloaded layers to the first device.
+Omit `-ts` to split by available device memory. Check each device's
+`model buffer size` at startup. Layers can have different sizes.
+
+The CLI and server warn and use layer splitting if you request `-sm tensor`
+with Mach-1, Mach-2 or Majorana-1. They keep your `-ts` proportions. With
+the library or `llama-bench`, select layer splitting explicitly.
+
+For a fully offloaded Majorana-1 model, the split counts 24 distinct layers
+and the output. Each pass keeps its own KV cache on the device holding the
+layer's weights. The weights stay packed. Each device that runs
+packed projections loads one 2,544-byte lookup table.
+Partial offload still counts logical layers for `-ngl`.
 
 ## Notes
 

@@ -1247,13 +1247,14 @@ static __global__ void flash_attn_stream_k_fixup_general(
     *dst = fattn_normalize(dst_val, rowsum);
 }
 
-template<int D> // D == head size
+template<int D, int N = 0> // D == head size, N == fixed number of parts or 0 for a runtime count
 __launch_bounds__(D, 1)
 static __global__ void flash_attn_combine_results(
         const float  * VKQ_parts_ptr,
         const float2 * VKQ_meta_ptr,
         float * dst_ptr,
-        const int parallel_blocks) {
+        const int n_parts) {
+    const int parallel_blocks = N ? N : n_parts;
     ggml_cuda_pdl_lc();
     const float  * GGML_CUDA_RESTRICT VKQ_parts = VKQ_parts_ptr;
     const float2 * GGML_CUDA_RESTRICT VKQ_meta  = VKQ_meta_ptr;
@@ -1280,13 +1281,19 @@ static __global__ void flash_attn_combine_results(
     const int tid = threadIdx.x;
     __builtin_assume(tid < D);
 
-    extern __shared__ float2 meta[];
     ggml_cuda_pdl_sync();
-    for (int i = tid; i < 2*parallel_blocks; i += D) {
-        ((float *) meta)[i] = ((const float *)VKQ_meta) [i];
-    }
 
-    __syncthreads();
+    // For two parts, read both metadata pairs directly and let the compiler
+    // unroll the reduction. Larger splits share the records across warps.
+    const float2 * meta = VKQ_meta;
+    if constexpr (N == 0) {
+        extern __shared__ float2 shared_meta[];
+        for (int i = tid; i < 2*parallel_blocks; i += D) {
+            ((float *) shared_meta)[i] = ((const float *) VKQ_meta)[i];
+        }
+        __syncthreads();
+        meta = shared_meta;
+    }
 
     float kqmax = meta[0].x;
     for (int l = 1; l < parallel_blocks; ++l) {
@@ -1686,10 +1693,12 @@ void launch_fattn(
     } else if (parallel_blocks > 1) {
         const dim3 block_dim_combine(DV, 1, 1);
         const dim3 blocks_num_combine(Q->ne[1], Q->ne[2], Q->ne[3]);
-        const size_t nbytes_shared_combine = parallel_blocks*sizeof(float2);
+        const bool two_parts = DV == 128 && parallel_blocks == 2;
+        const size_t nbytes_shared_combine = two_parts ? 0 : parallel_blocks*sizeof(float2);
+        const auto combine = two_parts ? flash_attn_combine_results<DV, 2> : flash_attn_combine_results<DV>;
 
         const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_combine, block_dim_combine, nbytes_shared_combine, main_stream);
-        ggml_cuda_kernel_launch(flash_attn_combine_results<DV>, launch_params,
+        ggml_cuda_kernel_launch(combine, launch_params,
             dst_tmp.ptr, dst_tmp_meta.ptr, (float *) KQV->data, parallel_blocks);
     }
     CUDA_CHECK(cudaGetLastError());

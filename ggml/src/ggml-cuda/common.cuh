@@ -56,6 +56,7 @@
 #define GGML_CUDA_CC_ORIN            870
 #define GGML_CUDA_CC_ADA_LOVELACE    890
 #define GGML_CUDA_CC_HOPPER          900
+#define GGML_CUDA_CC_BLACKWELL_SM100 1000
 // While BW spans CC 1000, 1100 & 1200, we are integrating Tensor Core instructions available to 1200 family, see
 // https://docs.nvidia.com/cutlass/media/docs/cpp/blackwell_functionality.html#blackwell-sm120-gemms
 #define GGML_CUDA_CC_BLACKWELL       1200
@@ -64,6 +65,11 @@
 #define GGML_CUDA_CC_OFFSET_AMD      0x1000000
 #define GGML_CUDA_CC_OFFSET_MTHREADS 0x0100000
 #define GGML_CUDA_CC_IS_NVIDIA(cc)   (cc < GGML_CUDA_CC_OFFSET_MTHREADS)
+
+// Ampere-class GPUs share the SM80 schedule of the packed Majorana-1 kernels: A100 (SM80),
+// RTX 30 (SM86), Jetson Orin (SM87) and RTX 40 / L4 / L40 (SM89). Usable in #if with __CUDA_ARCH__.
+#define GGML_CUDA_CC_IS_AMPERE_CLASS(cc) ((cc) == GGML_CUDA_CC_AMPERE || (cc) == GGML_CUDA_CC_AMPERE_GA10X || \
+                                          (cc) == GGML_CUDA_CC_ORIN   || (cc) == GGML_CUDA_CC_ADA_LOVELACE)
 
 // AMD
 // GCN/CDNA, wave size is 64

@@ -326,22 +326,23 @@ static __global__ void depth_mix_f32(
 
 // one block per (query, token) and one thread per float4 of the row: the query, the B stack rows and cur are loaded once and kept in registers (MAXB >= B, B <= 8, n <= 3072)
 // NORM (Q == 1) also applies the rms_norm * weight that follows the mix; dst is then [n, T] with row stride dst_s1
-template <int MAXB, bool NORM>
+template <int MAXB, bool NORM, int NWARPS = 0>
 static __global__ void __launch_bounds__(768) depth_mix_reg_f32(
         const float * stack, const float * cur, const float * query, const float * __restrict__ nw, float * dst,
-        const int n, const int B, const int Q, const int64_t stack_s1, const int64_t stack_s2, const int64_t cur_s1,
+        const int n, const int n_stack, const int Q, const int64_t stack_s1, const int64_t stack_s2, const int64_t cur_s1,
         const int64_t query_s1, const int64_t dst_s1, const bool norm_cur, const float eps, const float scale,
         const float out_eps) {
     ggml_cuda_pdl_lc();
 
+    const int B    = NWARPS ? MAXB : n_stack;
     const int q    = blockIdx.x;
     const int t    = blockIdx.y;
     const int tid  = threadIdx.x;
     const int lane = tid % WARP_SIZE;
     const int warp = tid / WARP_SIZE;
-    const int NW   = blockDim.x / WARP_SIZE;
+    const int NW   = NWARPS ? NWARPS : blockDim.x / WARP_SIZE;
     const int i    = tid*4;
-    const bool active = i < n;
+    const bool active = NWARPS != 0 || i < n;
 
     const float * qv = query + q*query_s1;
     const float * st = stack + t*stack_s2;
@@ -405,12 +406,28 @@ static __global__ void __launch_bounds__(768) depth_mix_reg_f32(
         }
     }
     __syncthreads();
+    if constexpr (NWARPS != 0) {
+        // At most six independent sums. One lane per sum reads the warp partials
+        // in the original order, then broadcasts the result within its warp.
+        float value = 0.0f;
+        if (lane < MAXB + 2) {
 #pragma unroll
-    for (int r = 0; r < MAXB + 2; ++r) {
-        if (r < B || r >= MAXB) {
-            acc[r] = 0.0f;
-            for (int w = 0; w < NW; ++w) {
-                acc[r] += s_acc[w][r];
+            for (int w = 0; w < NWARPS; ++w) {
+                value += s_acc[w][lane];
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < MAXB + 2; ++r) {
+            acc[r] = ggml_cuda_shfl(value, r);
+        }
+    } else {
+#pragma unroll
+        for (int r = 0; r < MAXB + 2; ++r) {
+            if (r < B || r >= MAXB) {
+                acc[r] = 0.0f;
+                for (int w = 0; w < NW; ++w) {
+                    acc[r] += s_acc[w][r];
+                }
             }
         }
     }
@@ -468,14 +485,15 @@ static __global__ void __launch_bounds__(768) depth_mix_reg_f32(
             ss += o[j]*o[j];
         }
         ss = warp_reduce_sum(ss);
-        __syncthreads();  // s_acc is reused
+        // Keep the norm partials separate so late readers of s_acc need no extra barrier.
+        __shared__ float norm_part[WARP_SIZE];
         if (lane == 0) {
-            s_acc[warp][0] = ss;
+            norm_part[warp] = ss;
         }
         __syncthreads();
         ss = 0.0f;
         for (int w = 0; w < NW; ++w) {
-            ss += s_acc[w][0];
+            ss += norm_part[w];
         }
         const float rn = rsqrtf(ss/n + out_eps);
         if (active) {
@@ -523,7 +541,17 @@ static void depth_mix_reg_launch(ggml_backend_cuda_context & ctx, const ggml_ten
                 (int64_t) (cur->nb[2]/sizeof(float)), (int64_t) (query->nb[1]/sizeof(float)), dst_s1,
                 norm_cur, eps, scale, out_eps);
     };
-    if (B <= 4) {
+    // Exactly 18 full warps cover a 2304-channel row. Specialize the number
+    // of rows so every partial read in the warp is initialized.
+    if (T == 1 && n == 2304 && WARP_SIZE == 32 && B >= 1 && B <= 4 &&
+            ggml_cuda_inkling_fast_path(ggml_cuda_info().devices[ctx.device].cc)) {
+        switch (B) {
+            case 1: launch(depth_mix_reg_f32<1, NORM, 18>); break;
+            case 2: launch(depth_mix_reg_f32<2, NORM, 18>); break;
+            case 3: launch(depth_mix_reg_f32<3, NORM, 18>); break;
+            case 4: launch(depth_mix_reg_f32<4, NORM, 18>); break;
+        }
+    } else if (B <= 4) {
         launch(depth_mix_reg_f32<4, NORM>);
     } else {
         launch(depth_mix_reg_f32<8, NORM>);
@@ -842,8 +870,63 @@ static __global__ void __launch_bounds__(LOOP_CTRL_GROUP_THREADS) loop_ctrl_grou
     }
 }
 
+// Preserve the addition order of the per-block sums in both launch modes.
+template <int WIDTH, typename T>
+static __device__ __forceinline__ void loop_ctrl_group_normalize(const ggml_cuda_loop_ctrl_group & grp,
+        const T * vtmp, const T * vpart, const int c, const int nblk) {
+    static_assert(WIDTH % LOOP_CTRL_GROUP_THREADS == 0, "whole passes only");
+    const int n    = WIDTH ? WIDTH : grp.n;
+    const int tid  = threadIdx.x;
+    const int lane = tid % WARP_SIZE;
+    const int row  = tid / WARP_SIZE;
+    __shared__ float s_red[LOOP_CTRL_GROUP_ROWS];
+    const ggml_cuda_loop_ctrl_unit & v = grp.u[c];
+    float s = 0.0f;
+    for (int b = tid; b < nblk; b += LOOP_CTRL_GROUP_THREADS) {
+        s += vpart[(int64_t) c*nblk + b];
+    }
+    s = warp_reduce_sum(s);
+    if (lane == 0) {
+        s_red[row] = s;
+    }
+    __syncthreads();
+
+    constexpr int PER = WIDTH ? WIDTH/LOOP_CTRL_GROUP_THREADS : LOOP_CTRL_GROUP_MAX_N4*4;
+    float w[PER];
+#pragma unroll
+    for (int j = 0; j < PER; ++j) {
+        const int k = tid + j*LOOP_CTRL_GROUP_THREADS;
+        w[j] = k < n && v.nw ? v.nw[k] : 1.0f;
+    }
+    const float x     = warp_reduce_sum(lane < LOOP_CTRL_GROUP_ROWS ? s_red[lane] : 0.0f);
+    const float scale = v.nw ? rsqrtf(x/n + v.neps) : 1.0f;
+    float d[PER];
+#pragma unroll
+    for (int j = 0; j < PER; ++j) {
+        const int k = tid + j*LOOP_CTRL_GROUP_THREADS;
+        d[j] = k < n ? vtmp[(int64_t) c*n + k] : 0.0f;
+    }
+#pragma unroll
+    for (int j = 0; j < PER; ++j) {
+        const int k = tid + j*LOOP_CTRL_GROUP_THREADS;
+        if (k < n) {
+            v.out[k] = v.nw ? __fmul_rn(__fmul_rn(scale, d[j]), w[j]) : d[j];
+        }
+    }
+}
+
+// One block per controller. Waiting for the entire up projection also
+// covers groups where an output aliases another controller's input.
+static __global__ void loop_ctrl_group_output(const ggml_cuda_loop_ctrl_group grp, const float * tmp, const float * partial) {
+    ggml_cuda_pdl_lc();
+    ggml_cuda_pdl_sync();
+    loop_ctrl_group_normalize<2304>(grp, tmp, partial, blockIdx.x, 2304/LOOP_CTRL_GROUP_ROWS);
+}
+
 // the up products: each warp takes CPW channels of a controller, tmp = cur - tanh(wf . gate)*cur + tanh(wg . gate)*msg, and the sums of squares of ROWS channels (partial blockIdx.x*CPW + h)
-// the last block of each controller adds its sums in order, normalizes and writes the outputs; with shared_tail the grid's last block does it for every controller, so an output may overlap any input
+// With SPLIT a separate kernel normalizes all outputs. Otherwise the last
+// block of each controller (or the grid for shared_tail) does that work.
+template <bool SPLIT>
 static __global__ void __launch_bounds__(LOOP_CTRL_GROUP_THREADS, 4) loop_ctrl_group_up_f32(
         const ggml_cuda_loop_ctrl_group grp, const float * gate, float * tmp, float * partial, unsigned int * counter,
         const int nblk) {
@@ -852,8 +935,8 @@ static __global__ void __launch_bounds__(LOOP_CTRL_GROUP_THREADS, 4) loop_ctrl_g
     const int tid  = threadIdx.x;
     const int lane = tid % WARP_SIZE;
     const int row  = tid / WARP_SIZE;
-    const int n    = grp.n;
-    const int rank = grp.rank;
+    const int n    = SPLIT ? 2304 : grp.n;
+    const int rank = SPLIT ? 64 : grp.rank;
 
     const ggml_cuda_loop_ctrl_unit & u = grp.u[c];
 
@@ -901,7 +984,6 @@ static __global__ void __launch_bounds__(LOOP_CTRL_GROUP_THREADS, 4) loop_ctrl_g
     // the butterfly reduction leaves every sum in every lane: lane h combines channel h
     static_assert(LOOP_CTRL_GROUP_CPW <= WARP_SIZE, "a lane per channel");
     __shared__ float s_sq[LOOP_CTRL_GROUP_CPW][LOOP_CTRL_GROUP_ROWS];
-    __shared__ bool  s_last;
     if (lane < LOOP_CTRL_GROUP_CPW) {
         const int h = lane;
         float gt = 0.0f;
@@ -937,6 +1019,11 @@ static __global__ void __launch_bounds__(LOOP_CTRL_GROUP_THREADS, 4) loop_ctrl_g
             partial[(int64_t) c*nblk + p] = s;
         }
     }
+    if constexpr (SPLIT) {
+        return;
+    }
+
+    __shared__ bool s_last;
     // the barrier orders every thread's stores of tmp and partial before thread 0's fence and count, as in a grid sync
     __syncthreads();
     if (tid == 0) {
@@ -950,46 +1037,13 @@ static __global__ void __launch_bounds__(LOOP_CTRL_GROUP_THREADS, 4) loop_ctrl_g
     }
     __threadfence();
 
-    // other blocks' stores are read with volatile loads; per controller, the block sums in order, then the outputs
+    // The last block reads other blocks' stores with volatile loads.
     const volatile float * vpart = partial;
     const volatile float * vtmp  = tmp;
-    __shared__ float s_red[LOOP_CTRL_GROUP_ROWS];
     const int c0 = grp.shared_tail ? 0           : c;
     const int c1 = grp.shared_tail ? grp.n_units : c + 1;
     for (int cc = c0; cc < c1; ++cc) {
-        const ggml_cuda_loop_ctrl_unit & v = grp.u[cc];
-        float s = 0.0f;
-        for (int b = tid; b < nblk; b += LOOP_CTRL_GROUP_THREADS) {
-            s += vpart[(int64_t) cc*nblk + b];
-        }
-        s = warp_reduce_sum(s);
-        if (lane == 0) {
-            s_red[row] = s;
-        }
-        __syncthreads();
-
-        constexpr int PER = LOOP_CTRL_GROUP_MAX_N4*4;  // n <= PER*LOOP_CTRL_GROUP_THREADS values per thread
-        float w[PER];
-#pragma unroll
-        for (int j = 0; j < PER; ++j) {
-            const int k = tid + j*LOOP_CTRL_GROUP_THREADS;
-            w[j] = k < n && v.nw ? v.nw[k] : 1.0f;
-        }
-        const float x     = warp_reduce_sum(lane < LOOP_CTRL_GROUP_ROWS ? s_red[lane] : 0.0f);
-        const float scale = v.nw ? rsqrtf(x/n + v.neps) : 1.0f;
-        float d[PER];
-#pragma unroll
-        for (int j = 0; j < PER; ++j) {
-            const int k = tid + j*LOOP_CTRL_GROUP_THREADS;
-            d[j] = k < n ? vtmp[(int64_t) cc*n + k] : 0.0f;
-        }
-#pragma unroll
-        for (int j = 0; j < PER; ++j) {
-            const int k = tid + j*LOOP_CTRL_GROUP_THREADS;
-            if (k < n) {
-                v.out[k] = v.nw ? __fmul_rn(__fmul_rn(scale, d[j]), w[j]) : d[j];
-            }
-        }
+        loop_ctrl_group_normalize<0>(grp, vtmp, vpart, cc, nblk);
         // s_red is written again by the next controller
         __syncthreads();
     }
@@ -1002,7 +1056,7 @@ bool ggml_cuda_loop_ctrl_group_supported(int n, int rank) {
 
 template <int RPB>
 static void loop_ctrl_group_launch(const ggml_cuda_loop_ctrl_group & grp, float * gate, float * tmp, float * partial,
-        unsigned int * counter, const int nblk, cudaStream_t stream) {
+        unsigned int * counter, const int nblk, const bool split, cudaStream_t stream) {
     {
         const ggml_cuda_kernel_launch_params params(dim3((unsigned) (grp.rank/RPB), (unsigned) grp.n_units, 1u),
                 dim3(LOOP_CTRL_GROUP_THREADS, 1, 1), 2*grp.n*sizeof(float), stream);
@@ -1012,7 +1066,12 @@ static void loop_ctrl_group_launch(const ggml_cuda_loop_ctrl_group & grp, float 
         const int nup = (nblk + LOOP_CTRL_GROUP_CPW - 1)/LOOP_CTRL_GROUP_CPW;
         const ggml_cuda_kernel_launch_params params(dim3((unsigned) nup, (unsigned) grp.n_units, 1u),
                 dim3(LOOP_CTRL_GROUP_THREADS, 1, 1), 0, stream);
-        ggml_cuda_kernel_launch(loop_ctrl_group_up_f32, params, grp, (const float *) gate, tmp, partial, counter, nblk);
+        auto kernel = split ? loop_ctrl_group_up_f32<true> : loop_ctrl_group_up_f32<false>;
+        ggml_cuda_kernel_launch(kernel, params, grp, (const float *) gate, tmp, partial, counter, nblk);
+    }
+    if (split) {
+        ggml_cuda_kernel_launch(loop_ctrl_group_output, {dim3((unsigned) grp.n_units), dim3(LOOP_CTRL_GROUP_THREADS), 0, stream},
+                grp, (const float *) tmp, (const float *) partial);
     }
 }
 
@@ -1034,11 +1093,15 @@ void ggml_cuda_op_loop_ctrl_group(ggml_backend_cuda_context & ctx, const ggml_cu
     float        * partial = tmp + (size_t) grp.n_units*grp.n;
     unsigned int * counter = (unsigned int *) (partial + (size_t) grp.n_units*nblk);
 
+    // For 2304 channels the separate normalization needs only nine passes
+    // per block and avoids the grid-wide counter in the projection kernel.
+    const bool split = grp.n == 2304 && grp.rank == 64 && ggml_cuda_inkling_fast_path(ggml_cuda_info().devices[ctx.device].cc);
+
     // two rows per block with more than one controller (enough blocks for the SMs): every block reads all of cur and msg, so this halves those reads
     if (grp.n_units > 1 && grp.rank % 2 == 0) {
-        loop_ctrl_group_launch<2>(grp, gate, tmp, partial, counter, nblk, stream);
+        loop_ctrl_group_launch<2>(grp, gate, tmp, partial, counter, nblk, split, stream);
     } else {
-        loop_ctrl_group_launch<1>(grp, gate, tmp, partial, counter, nblk, stream);
+        loop_ctrl_group_launch<1>(grp, gate, tmp, partial, counter, nblk, split, stream);
     }
 }
 
@@ -1131,17 +1194,17 @@ static __device__ __forceinline__ void rel_bias_load8(const TS * p, float (&v)[8
     }
 }
 
-template <typename TS>
+template <typename TS, bool SINGLE = false>
 static __global__ void __launch_bounds__(REL_BIAS_SINK_THREADS) rel_bias_sink_f32(
         const float * w, const float * r, float * dst, const int K, const int nrows_w, const int nrows,
         const TS * sw, const float * x, const int n_embd, const int n_head, const int64_t sw_s1, const int64_t x_s1) {
     __shared__ float s_part[REL_BIAS_SINK_THREADS/WARP_SIZE];
 
     const unsigned int col = blockIdx.y;
-    const int h  = col % n_head;
-    const int tk = col / n_head;
+    const int h  = SINGLE ? (int) col : col % n_head;
+    const int tk = SINGLE ? 0 : col / n_head;
     const int j  = blockIdx.x*blockDim.x + threadIdx.x;
-    const int n8 = n_embd/8;
+    const int n8 = SINGLE ? 2304/8 : n_embd/8;
 
     ggml_cuda_pdl_lc();
     // the weights: the sink row of head h (at most two chunks of 8 per thread) and bias row j
@@ -1154,16 +1217,28 @@ static __global__ void __launch_bounds__(REL_BIAS_SINK_THREADS) rel_bias_sink_f3
         }
     }
     float wj[GGML_CUDA_REL_BIAS_MAX_K];
+    if constexpr (SINGLE) {
+        // The single-token path has 16 aligned weights per row.
 #pragma unroll
-    for (int k = 0; k < GGML_CUDA_REL_BIAS_MAX_K; ++k) {
-        wj[k] = k < K && j < nrows_w ? w[(int64_t) j*K + k] : 0.0f;
+        for (int i = 0; i < 4; ++i) {
+            const float4 v = j < nrows_w ? ((const float4 *) w)[(int64_t) j*4 + i] : make_float4(0, 0, 0, 0);
+            wj[4*i + 0] = v.x;
+            wj[4*i + 1] = v.y;
+            wj[4*i + 2] = v.z;
+            wj[4*i + 3] = v.w;
+        }
+    } else {
+#pragma unroll
+        for (int k = 0; k < GGML_CUDA_REL_BIAS_MAX_K; ++k) {
+            wj[k] = k < K && j < nrows_w ? w[(int64_t) j*K + k] : 0.0f;
+        }
     }
 
     ggml_cuda_pdl_sync();
     float rc[GGML_CUDA_REL_BIAS_MAX_K];
 #pragma unroll
     for (int k = 0; k < GGML_CUDA_REL_BIAS_MAX_K; ++k) {
-        rc[k] = k < K ? r[(int64_t) col*K + k] : 0.0f;
+        rc[k] = (SINGLE || k < K) ? r[(int64_t) col*(SINGLE ? 16 : K) + k] : 0.0f;
     }
     float acc = 0.0f;
 #pragma unroll
@@ -1195,7 +1270,7 @@ static __global__ void __launch_bounds__(REL_BIAS_SINK_THREADS) rel_bias_sink_f3
     float b = 0.0f;
 #pragma unroll
     for (int k = 0; k < GGML_CUDA_REL_BIAS_MAX_K; ++k) {
-        if (k < K) {
+        if (SINGLE || k < K) {
             b += wj[k]*rc[k];
         }
     }
@@ -1235,6 +1310,11 @@ void ggml_cuda_op_rel_bias_sink(ggml_backend_cuda_context & ctx, const ggml_tens
         ggml_cuda_kernel_launch(kernel, params, (const float *) w->data, (const float *) r->data, (float *) dst->data, K,
             (int) w->ne[1], nrows, sw_d, (const float *) x->data, n_embd, n_head, sw_s1, x_s1);
     };
+    if (sw->type == GGML_TYPE_BF16 && ncols == n_head && K == 16 && n_embd == 2304 &&
+            (uintptr_t) w->data % 16 == 0 && ggml_cuda_inkling_fast_path(ggml_cuda_info().devices[ctx.device].cc)) {
+        launch(rel_bias_sink_f32<nv_bfloat16, true>, (const nv_bfloat16 *) sw->data);
+        return;
+    }
     switch (sw->type) {
         case GGML_TYPE_F32:  launch(rel_bias_sink_f32<float>,       (const float *)       sw->data); break;
         case GGML_TYPE_F16:  launch(rel_bias_sink_f32<half>,        (const half *)        sw->data); break;

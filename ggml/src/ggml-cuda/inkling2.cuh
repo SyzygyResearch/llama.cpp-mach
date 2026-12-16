@@ -4,6 +4,13 @@
 
 // fused op chains of the Inkling 2 graph
 
+// Match the target of the scheduled kernels, including when building fat binaries.
+// Ampere-class covers the consumer RTX 30 and RTX 40 cards as well as A100.
+static inline bool ggml_cuda_inkling_fast_path(const int cc) {
+    return (GGML_CUDA_CC_IS_AMPERE_CLASS(cc) || cc == GGML_CUDA_CC_HOPPER || cc == GGML_CUDA_CC_BLACKWELL_SM100) &&
+           ggml_cuda_highest_compiled_arch(cc) == cc;
+}
+
 // largest conv width and stack depth the fused kernels handle
 #define GGML_CUDA_SHORT_CONV_MAX_K   8
 #define GGML_CUDA_DEPTH_MIX_MAX_ROWS 16
@@ -66,7 +73,8 @@ void ggml_cuda_op_loop_ctrl(ggml_backend_cuda_context & ctx, const ggml_tensor *
         const ggml_tensor * w_down, const ggml_tensor * w_gain, const ggml_tensor * w_forget, ggml_tensor * gate, ggml_tensor * dst);
 
 // 1 to GGML_CUDA_LOOP_CTRL_GROUP_MAX loop controllers (such as the Q, K and V ones of a layer visit) of one token, each optionally followed by rms_norm(dst)*nw
-// two kernels: the down products of every controller, then the up products and norms; cur and msg are read with an element stride, so a strided view needs no copy
+// Down and up products, followed by normalization (in the up kernel or a separate pass).
+// cur and msg are read with an element stride, so a strided view needs no copy.
 #define GGML_CUDA_LOOP_CTRL_GROUP_MAX 4
 
 struct ggml_cuda_loop_ctrl_unit {

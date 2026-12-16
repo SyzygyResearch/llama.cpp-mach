@@ -1,0 +1,114 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+#include "types.glsl"
+
+layout(local_size_x = 128) in;
+#include "trellis_mm.glsl"
+
+layout(binding = 3) readonly buffer Codes { uint16_t codes[]; };
+layout(binding = 4) readonly buffer Lut   { uint16_t lut[]; };
+layout(binding = 5) readonly buffer Gamma { uint16_t gamma[]; };
+layout(binding = 6) readonly buffer Rbs   { float rbs[]; };
+
+#ifdef TRELLIS_SPLIT_CODES
+layout(binding = 7) readonly buffer CodesHi { uint16_t codes_hi[]; };
+#endif
+
+#include "trellis_decode.glsl"
+
+shared float table[256];
+shared float partial[128];
+
+const float e2m1[] = float[](0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0);
+
+// NVFP4 data and E4M3 scales are packed in two consecutive byte streams.
+float nvfp4_dot(uint base, uint row, uint b, uint x) {
+    uint pos = row*n + 16u*b;
+    uint scales = base + m*n/4u;
+    uint sc = (trellis_code(scales + pos/32u) >> ((pos & 16u)/2u)) & 255u;
+    float dot = 0.0;
+    for (uint j = 0u; j < 16u; j += 4u) {
+        uint word = trellis_code(base + (pos+j)/4u);
+        for (uint k = 0u; k < 4u; ++k) {
+            uint q = word >> (4u*k);
+            float w = e2m1[q & 7u];
+            dot += ((q & 8u) != 0u ? -w : w)*scr[x+j+k];
+        }
+    }
+    return dot*e4m3_to_fp32(sc);
+}
+
+// Each workgroup walks a strip of 16 rows, with eight threads per row.
+// Decode directly into the dot products. No expanded weights are stored.
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint a = gl_WorkGroupID.x;
+    uint part = gl_WorkGroupID.y;
+    uint im = expert(first + gl_WorkGroupID.z)*n_part + part;
+    uint item = gl_WorkGroupID.z*n_part + part;
+    uint d = 8u*im;
+    uint kind = desc[d];
+    uint bits = desc[d+1u];
+    uint offset = desc[d+2u];
+    uint a0 = desc[d+4u];
+    uint a1 = desc[d+5u];
+    uint mb = m/16u;
+    uint nb = n/16u;
+    uint i = tid%16u;
+    uint row = a*16u + i;
+
+    if (kind != KIND_NVFP4) {
+        uint size = kind == KIND_VHASH ? 256u : 127u;
+        for (uint k = tid; k < size; k += gl_WorkGroupSize.x) {
+            table[k] = unpackHalf2x16(uint(lut[desc[d+3u] + k])).x;
+        }
+    }
+    barrier();
+
+    float acc = 0.0;
+    for (uint b = tid/16u; b < nb; b += gl_WorkGroupSize.x/16u) {
+        uint x = item*n + 16u*b;
+        if (kind == KIND_NVFP4) {
+            acc += nvfp4_dot(offset, row, b, x);
+            continue;
+        }
+
+        uint words = bits*(kind == KIND_VHASH ? 4u : 16u);
+        uint base  = offset + (a*nb + b)*words;
+        float dot = 0.0;
+        if (kind == KIND_VHASH) {
+            for (uint j = 0u; j < 4u; ++j) {
+                uint s = trellis_state(base, words, (i*4u + j)*bits);
+                uint h = ((s*a0) >> 16) | ((s*a1) & 0xffff0000u);
+                for (uint k = 0u; k < 4u; ++k) {
+                    dot += table[(h >> (8u*k)) & 255u]*scr[x + j*4u + k];
+                }
+            }
+        } else {
+            for (uint j = 0u; j < 16u; ++j) {
+                uint s = trellis_state(base, words, (i*16u + j)*bits);
+                dot += table[trellis_hash(s, a0, a1)]*scr[x+j];
+            }
+        }
+
+        uint wave = a + b;
+        uint g = desc[d+6u] == 1u ? b : mb + nb - wave - (wave < nb ? 1u : 2u);
+        float f = unpackHalf2x16(uint(gamma[im*(mb+nb) + g])).x;
+        if (rbs_g != 0u) {
+            f *= rbs[row*rbs_g + (b*16u)/(n/rbs_g)];
+        }
+        acc += f*dot;
+    }
+    partial[tid] = acc;
+    barrier();
+
+    if (tid < 16u) {
+        float sum = 0.0;
+        for (uint k = tid; k < gl_WorkGroupSize.x; k += 16u) {
+            sum += partial[k];
+        }
+        scr[z_off + item*m + row] = sum;
+    }
+}

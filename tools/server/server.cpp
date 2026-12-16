@@ -635,6 +635,7 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
         llama_backend_free();
     };
 
+    server_stream_session_manager_start();
     if (!ctx_http.start()) {
         clean_up();
         SRV_ERR("%s", "exiting due to HTTP server error\n");
@@ -758,6 +759,7 @@ static int server_run_instance(common_params & params, server_role & role, commo
     };
 
     // start the HTTP server before downloading and loading the model to be able to serve /health and /models/sse requests
+    server_stream_session_manager_start();
     if (!ctx_http.start()) {
         clean_up();
         SRV_ERR("%s", "exiting due to HTTP server error\n");
@@ -945,10 +947,6 @@ int llama_server(int argc, char ** argv) {
     common_params params;
 
     common_init();
-
-    // start the stream session manager GC right after common init, before any HTTP route can
-    // touch it. lifecycle is symmetric, stop_gc() runs in clean_up() before backend free
-    server_stream_session_manager_start();
 
     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_SERVER)) {
         return 1;

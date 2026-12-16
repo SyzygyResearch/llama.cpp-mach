@@ -1,0 +1,87 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+layout(local_size_x = 128) in;
+#include "trellis_mm.glsl"
+
+layout(binding = 3) readonly buffer Signs { uint16_t signs[]; };
+layout(binding = 4) readonly buffer Io    { float io[]; };
+#ifdef TRELLIS_OUT
+layout(binding = 5) readonly buffer Scale { float scale[]; };
+layout(binding = 6) writeonly buffer Dst  { float dst[]; };
+#else
+layout(binding = 5) readonly buffer X     { float x[]; };
+#endif
+
+#include "trellis_rot.glsl"
+
+// Same radix-12 and radix-20 factors as the CPU codec.
+const uint h12[] = uint[](
+    0x00ffd, 0x00554, 0x00c37, 0x00691, 0x000df, 0x00a45,
+    0x00373, 0x00919, 0x00dc3, 0x00469, 0x0070f, 0x001a5);
+const uint h20[] = uint[](
+    0xffffd, 0x55554, 0x0c3f7, 0xa6951, 0x30cdf, 0x9a645, 0xc307f, 0x69a15, 0x0fd0f, 0xa54a5,
+    0x33733, 0x99199, 0xc1fc3, 0x68569, 0xf430f, 0x529a5, 0xdcc33, 0x46699, 0x7f0c3, 0x15a69);
+
+void main() {
+    uint slot = first + gl_WorkGroupID.z;
+    uint part = gl_WorkGroupID.y;
+    uint e    = expert(slot);
+    uint im   = e*n_part + part;
+    uint item = gl_WorkGroupID.z*n_part + part;
+    bool nv   = desc[8u*im] == KIND_NVFP4;
+    uint base = gl_WorkGroupID.x*(rot == 1u ? gl_WorkGroupSize.x : rot);
+    uint sg   = im*(n + m) + base;
+    uint ch   = e*(n + m*n_part) + base;
+#ifdef TRELLIS_OUT
+    uint size = m;
+    uint src = z_off + item*m + base;
+    uint out_base = (slot*n_part + part)*m + base;
+    sg += n;
+    ch += n + part*m;
+#else
+    uint size = n;
+    uint src = x_off + (slot % n_used % n_x)*x_s1 + (slot/n_used)*x_s2 + base;
+    uint out_base = item*n + base;
+#endif
+    uint len = rot == 1u ? min(gl_WorkGroupSize.x, size - base) : rot;
+    uint radix = rot % 12u == 0u ? 12u : rot % 20u == 0u ? 20u : 1u;
+    uint p2 = rot/radix;
+    for (uint i = gl_LocalInvocationID.x; i < len; i += gl_WorkGroupSize.x) {
+#ifdef TRELLIS_OUT
+        tile[i] = scr[src+i];
+#else
+        float v = x[src+i];
+        if (has_io != 0u) {
+            v *= io[ch+i];
+        }
+        tile[i] = nv ? v : v*trellis_sign(sg+i);
+#endif
+    }
+    trellis_fwht(len, nv ? 1u : p2);
+
+    for (uint i = gl_LocalInvocationID.x; i < len; i += gl_WorkGroupSize.x) {
+        float v = tile[i];
+        if (!nv && radix != 1u) {
+            uint row = radix == 12u ? h12[i/p2] : h20[i/p2];
+            v = 0.0;
+            for (uint c = 0u; c < radix; ++c) {
+                float a = tile[c*p2 + i%p2];
+                v += ((row >> c) & 1u) != 0u ? a : -a;
+            }
+        }
+        if (!nv && rot > 1u) {
+            v *= inversesqrt(float(rot));
+        }
+#ifdef TRELLIS_OUT
+        v *= scale[im];
+        if (!nv) {
+            v *= trellis_sign(sg+i);
+        }
+        dst[out_base+i] = has_io != 0u ? v*io[ch+i] : v;
+#else
+        scr[out_base+i] = v;
+#endif
+    }
+}

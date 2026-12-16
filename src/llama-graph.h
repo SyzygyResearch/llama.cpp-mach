@@ -1229,9 +1229,8 @@ struct llm_graph_context {
     // the trellis tables of a weight: this model's, or the target model's for a weight that a draft shares from it
     const llama_trellis & trellis_of(const ggml_tensor * w) const;
 
-    // matmul with a trellis-coded weight of tr (ids: the selected experts, or nullptr for a dense weight)
+    // matmul with a trellis-coded weight (ids: the selected experts, or nullptr for a dense weight)
     ggml_tensor * build_trellis_mm(
-            const llama_trellis       & tr,
             const llama_trellis_weight & tw,
               ggml_tensor * cur,
               ggml_tensor * ids) const;
