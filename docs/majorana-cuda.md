@@ -1,8 +1,10 @@
 # Majorana-1 on CUDA
 
 Build for your GPU's native architecture so the backend can select the packed
-kernels. Use `80-real` for A100, `90-real` for H100 or H200, and `100-real` for
-B200. This example targets B200 with CUDA 12.8.
+kernels. Use `86-real` for RTX 30 cards, `89-real` for RTX 40 cards, L4 or L40,
+`80-real` for A100, `90-real` for H100 or H200, and `100-real` for B200. RTX 30
+and RTX 40 cards run the same kernels as A100. A default CUDA build already
+includes `86-real` and `89-real`. This example targets B200 with CUDA 12.8.
 
 ```sh
 cmake -S . -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=100-real
