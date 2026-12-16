@@ -541,7 +541,7 @@ static __device__ __forceinline__ void trellis_rot_block(const unsigned int bx, 
     int z = 0;
     // Short input rotations have only a few warps. Keep signs in registers
     // across the dependency wait and fold them into the activation on arrival.
-#if __CUDA_ARCH__ == GGML_CUDA_CC_AMPERE || __CUDA_ARCH__ == GGML_CUDA_CC_HOPPER
+#if GGML_CUDA_CC_IS_AMPERE_CLASS(__CUDA_ARCH__) || __CUDA_ARCH__ == GGML_CUDA_CC_HOPPER
     constexpr bool preload = RADIX == 12 && Q == 1 && !OUT;
 #else
     constexpr bool preload = false;
@@ -1616,7 +1616,7 @@ static __device__ __forceinline__ void trellis_row(
         const int64_t   o  = (int64_t) (a*16 + i)*n + b*16;
         f = trellis_e4m3(__ldg(fq + (int64_t) m*n/2 + o/16));
         const uint8_t * q = fq + o/2;
-#if __CUDA_ARCH__ == GGML_CUDA_CC_AMPERE || __CUDA_ARCH__ == GGML_CUDA_CC_HOPPER || __CUDA_ARCH__ == GGML_CUDA_CC_BLACKWELL_SM100
+#if GGML_CUDA_CC_IS_AMPERE_CLASS(__CUDA_ARCH__) || __CUDA_ARCH__ == GGML_CUDA_CC_HOPPER || __CUDA_ARCH__ == GGML_CUDA_CC_BLACKWELL_SM100
         // All E2M1 values have a zero low byte in half precision. The three
         // magnitude bits select the high byte and the fourth supplies its sign.
         // Four selectors fit in a uint16_t. Load all four words together on
@@ -2418,7 +2418,7 @@ static __global__ void __launch_bounds__(NT*STRIP_GROUPS, (STRIP_GROUPS == 2 ? 2
 #else
     constexpr bool DIRECT = false;
     constexpr int  PF     = PREFETCH;
-#    if __CUDA_ARCH__ == GGML_CUDA_CC_AMPERE
+#    if GGML_CUDA_CC_IS_AMPERE_CLASS(__CUDA_ARCH__)
     constexpr bool LATE   = R == 4 && !BOTH && !RBS;
 #    else
     constexpr bool LATE   = false;
@@ -4074,8 +4074,10 @@ static void trellis_mm_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst, 
         const dim3 grid((Mb + 3)/4, n_part, ids ? n_z : (n_slot + n_pass - 1)/n_pass);
         // Replace the 16 KiB half table with a 32 or 64 KiB float table.
         // Only complete 64 x 64 weight tiles can skip the boundary checks.
+        // Before Hopper the rows are unpadded (TRELLIS_MMT_PAD_VHASH), which
+        // also keeps the wide kernel within the 99 KiB of RTX 30 and RTX 40.
         const auto & dev = ggml_cuda_info().devices[ctx.device];
-        const size_t wide_smem = trellis_mmt_smem(false) + (dev.cc == GGML_CUDA_CC_AMPERE ? 16 : 48)*1024;
+        const size_t wide_smem = trellis_mmt_smem(false) + (dev.cc < GGML_CUDA_CC_HOPPER ? 16 : 48)*1024;
         auto launch = [&](auto pre_c, auto wide_c) {
             constexpr bool PRE  = decltype(pre_c)::value;
             constexpr bool WIDE = decltype(wide_c)::value;

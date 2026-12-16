@@ -5,8 +5,9 @@
 // fused op chains of the Inkling 2 graph
 
 // Match the target of the scheduled kernels, including when building fat binaries.
+// Ampere-class covers the consumer RTX 30 and RTX 40 cards as well as A100.
 static inline bool ggml_cuda_inkling_fast_path(const int cc) {
-    return (cc == GGML_CUDA_CC_AMPERE || cc == GGML_CUDA_CC_HOPPER || cc == GGML_CUDA_CC_BLACKWELL_SM100) &&
+    return (GGML_CUDA_CC_IS_AMPERE_CLASS(cc) || cc == GGML_CUDA_CC_HOPPER || cc == GGML_CUDA_CC_BLACKWELL_SM100) &&
            ggml_cuda_highest_compiled_arch(cc) == cc;
 }
 

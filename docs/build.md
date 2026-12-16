@@ -249,11 +249,12 @@ cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES="86;89"
 ```
 
 For packed Majorana-1 inference, include the target GPU's architecture so the CUDA backend can select its optimized kernels.
-Use `80-real` for A100, `90-real` for H100 or H200, and `100-real` for B200.
-With CUDA 12.8 or later, one build can target all four GPUs.
+Use `86-real` for RTX 30 cards, `89-real` for RTX 40 cards, L4 or L40, `80-real` for A100, `90-real` for H100 or H200, and `100-real` for B200.
+RTX 30 and RTX 40 cards run the same kernels as A100.
+With CUDA 12.8 or later, one build can target all of them.
 
 ```bash
-cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES="80-real;90-real;100-real"
+cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES="80-real;86-real;89-real;90-real;100-real"
 ```
 
 ### Overriding the CUDA Version

@@ -66,6 +66,11 @@
 #define GGML_CUDA_CC_OFFSET_MTHREADS 0x0100000
 #define GGML_CUDA_CC_IS_NVIDIA(cc)   (cc < GGML_CUDA_CC_OFFSET_MTHREADS)
 
+// Ampere-class GPUs share the SM80 schedule of the packed Majorana-1 kernels: A100 (SM80),
+// RTX 30 (SM86), Jetson Orin (SM87) and RTX 40 / L4 / L40 (SM89). Usable in #if with __CUDA_ARCH__.
+#define GGML_CUDA_CC_IS_AMPERE_CLASS(cc) ((cc) == GGML_CUDA_CC_AMPERE || (cc) == GGML_CUDA_CC_AMPERE_GA10X || \
+                                          (cc) == GGML_CUDA_CC_ORIN   || (cc) == GGML_CUDA_CC_ADA_LOVELACE)
+
 // AMD
 // GCN/CDNA, wave size is 64
 #define GGML_CUDA_CC_GCN4       (GGML_CUDA_CC_OFFSET_AMD + 0x803)  // Tonga, Fiji, Polaris, minimum for fast fp16
